@@ -1,0 +1,31 @@
+# Runtime workspace & local SQLite state
+exp_workspace/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# Frontend & Static Build Artifacts
+frontend/node_modules/
+frontend/dist/
+backend/labops/static/
+*.tsbuildinfo
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
