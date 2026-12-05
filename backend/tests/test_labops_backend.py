@@ -353,3 +353,41 @@ async def test_real_ssh_server_probe_and_execution_flow(app_client: Any, monkeyp
     done_run = (await client.get(f"/api/runs/{run_id}")).json()["run"]
     assert done_run["state"] == "已完成"
     assert done_run["metrics"]["QPS"] == 25600
+
+
+async def test_spa_static_hosting_benchmarks_and_program_config(app_client: Any) -> None:
+    """验证前端构建产物托管、单机/跨设备基准持久化与算法程序配置同步。"""
+    app, client, ws_root = app_client
+
+    index_res = await client.get("/")
+    assert index_res.status_code == 200
+    assert "LabOps" in index_res.text
+
+    proto_res = await client.get("/AGENT_PROTOCOL.md")
+    assert proto_res.status_code == 200
+    assert "AGENT_PROTOCOL" in proto_res.text
+
+    single_bench = await client.post("/api/servers/gpu-h100-04/benchmarks/single")
+    assert single_bench.status_code == 200
+    assert "gpu-h100-04/numa/0" in single_bench.json()["deviceBenchmarks"]
+
+    pair_bench = await client.post(
+        "/api/servers/gpu-h100-04/benchmarks/pair",
+        json={"kind": "gpu", "batch": False, "source": 0, "target": 6},
+    )
+    assert pair_bench.status_code == 200
+    assert "gpu-h100-04/gpu/0/6" in pair_bench.json()["pairBenchmarks"]
+
+    prog_res = await client.put(
+        "/api/algorithms/query-optimizer/program",
+        json={
+            "lang": "Python",
+            "tags": "查询优化, 可复现基准",
+            "build": "ignored-for-python",
+            "launch": "python3 main.py {config_path} {output_path}",
+        },
+    )
+    assert prog_res.status_code == 200
+    assert prog_res.json()["algorithm"]["build"] == ""
+    algo_disk = json.loads((ws_root / "algos" / "query-optimizer" / "algo.json").read_text(encoding="utf-8"))
+    assert "可复现基准" in algo_disk["tags"]
