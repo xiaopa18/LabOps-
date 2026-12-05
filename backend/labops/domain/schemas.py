@@ -150,6 +150,12 @@ class ServerCreateRequest(BaseModel):
     title: str = ""
 
 
+class ServerUpdateRequest(BaseModel):
+    title: str = ""
+    cpuThreshold: float = Field(default=25.0, ge=1.0, le=100.0)
+    gpuThreshold: float = Field(default=10.0, ge=1.0, le=100.0)
+
+
 class ProbeIntervalRequest(BaseModel):
     interval: int = Field(..., ge=5)
 
@@ -161,7 +167,20 @@ class PairBenchmarkRequest(BaseModel):
     target: int | None = None
 
 
+class AlgorithmCreateRequest(BaseModel):
+    id: str = ""
+    name: str
+    description: str = ""
+    lang: str = "Python"
+    tags: list[str] | str = Field(default_factory=list)
+    build: str = ""
+    launch: str = ""
+    createStarterDraft: bool = False
+
+
 class ProgramConfigRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
     lang: str
     tags: list[str] | str = Field(default_factory=list)
     build: str = ""
@@ -176,17 +195,25 @@ class DatasetUpsertRequest(BaseModel):
     tree: str
     loading: str
     tags: list[str] | str = Field(default_factory=list)
-    paths: dict[str, str]
+    paths: dict[str, str] = Field(default_factory=dict)
 
 
 class ArchiveVersionRequest(BaseModel):
     algo: str
     folder: str
-    parent: str
+    parent: str | None = None
     version: str
     revision: str
-    parentRevision: str
+    parentRevision: str = ""
     message: str = ""
+
+
+class ReportUpsertRequest(BaseModel):
+    filename: str = ""
+    name: str
+    tags: list[str] | str = Field(default_factory=list)
+    runs: list[str] = Field(default_factory=list)
+    body: str
 
 
 class RejectDraftRequest(BaseModel):

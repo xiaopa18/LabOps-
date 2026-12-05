@@ -15,6 +15,7 @@ const emit = defineEmits<{
   navigate: [hash: string];
   openNewTask: [];
   openCancelRun: [run: RunRecord];
+  openDeleteRun: [run: RunRecord];
 }>();
 
 const store = useLabOpsStore();
@@ -304,7 +305,7 @@ function chartBarWidth(run: RunRecord): number {
 
 <template>
   <section v-if="route.view === 'runs'" aria-label="实验运行">
-    <div class="section-heading run-toolbar">
+    <div data-tour="runs-toolbar" class="section-heading run-toolbar">
       <div class="button-row wrap">
         <select v-model="runHost" class="field-select" aria-label="服务器">
           <option value="">全部机器</option>
@@ -327,7 +328,12 @@ function chartBarWidth(run: RunRecord): number {
         </TButton>
       </div>
       <div class="button-row wrap">
-        <TButton variant="outline" :loading="advancing" @click="advanceQueue">
+        <TButton
+          v-if="store.isDemo"
+          variant="outline"
+          :loading="advancing"
+          @click="advanceQueue"
+        >
           推进模拟调度
         </TButton>
         <TButton theme="primary" @click="emit('openNewTask')">
@@ -398,6 +404,12 @@ function chartBarWidth(run: RunRecord): number {
                   class="text-button danger-text"
                   @click="emit('openCancelRun', run)"
                 >{{ run.state === '运行中' ? '取消运行' : '取消排队' }}</button>
+                <button
+                  v-else
+                  type="button"
+                  class="text-button danger-text"
+                  @click="emit('openDeleteRun', run)"
+                >删除</button>
               </div>
             </td>
           </tr>

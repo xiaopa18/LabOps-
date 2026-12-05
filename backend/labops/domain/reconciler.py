@@ -3,46 +3,31 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from pathlib import Path
 from typing import Any
 
 from watchfiles import awatch
 
 from ..config import LabOpsSettings
 from ..db.connection import Database
+from ..demo.seeder import seed_demo_sandbox
 from ..errors import LabOpsError
 from ..events import EventBus
-from ..seed_data import (
-    AGENT_PROTOCOL_MD,
-    SEED_ALGORITHMS,
-    SEED_DATASETS,
-    SEED_GROUPS,
-    SEED_REPORTS,
-    SEED_RUNS,
-    SEED_SERVERS,
-    SEED_TASK_DRAFTS,
-    build_seed_csv,
-    mutate_seed_files,
-)
+from ..protocol_template import AGENT_PROTOCOL_MD
 from .schemas import is_safe_leaf, is_valid_version_id, parse_tags
 from .workspace_fs import (
     archive_draft_to_version,
-    generate_unified_patch,
     parse_dataset_files,
     parse_report_markdown,
     read_small_text,
     safe_workspace_path,
     scan_code_tree,
-    set_readonly,
     sha256_bytes,
-    write_dataset_files,
-    write_report_markdown,
     write_text_lf,
 )
 
 
 class WorkspaceManager:
-    """管理 exp_workspace/ 物理文件与 SQLite 索引的双向同步、草稿发现及版本归档。"""
+    """管理工作区物理文件与 SQLite 索引的双向同步、草稿发现及版本归档。"""
 
     def __init__(self, settings: LabOpsSettings, db: Database, events: EventBus) -> None:
         self.settings = settings
@@ -70,14 +55,13 @@ class WorkspaceManager:
         if not protocol_path.exists():
             write_text_lf(protocol_path, AGENT_PROTOCOL_MD)
 
-        seeded = await self.db.get_kv("seeded_v1", False)
-        has_any_algo = any((self.root / "algos").iterdir())
-        if self.settings.seed_sample_data and not seeded and not has_any_algo:
-            await self._seed_initial_workspace()
-            await self.db.set_kv("seeded_v1", True)
-        elif not seeded:
-            await self._ensure_base_metadata_if_empty()
-            await self.db.set_kv("seeded_v1", True)
+        # 仅在独立演示沙箱 (demo_workspace/) 首次初始化时写入模拟演示数据，正式环境保持纯净空白起步
+        if self.settings.is_demo:
+            seeded = await self.db.get_kv("demo_seeded_v1", False)
+            has_any_algo = any((self.root / "algos").iterdir())
+            if not seeded and not has_any_algo:
+                await seed_demo_sandbox(self.root, self.db)
+                await self.db.set_kv("demo_seeded_v1", True)
 
         await self.scan_and_reconcile()
 
@@ -119,280 +103,11 @@ class WorkspaceManager:
             except Exception:
                 await asyncio.sleep(2.0)
 
-    async def _ensure_base_metadata_if_empty(self) -> None:
-        now = int(time.time() * 1000)
-        existing_ws = await self.db.fetch_all("SELECT id FROM workspaces")
-        if not existing_ws:
-            async with self.db.transaction() as conn:
-                for tag in SEED_GROUPS:
-                    await conn.execute(
-                        "INSERT OR IGNORE INTO workspaces (id, name, tags_json, is_active, updated_at) VALUES (?, ?, ?, 0, ?)",
-                        (tag, tag, json.dumps([tag], ensure_ascii=False), now),
-                    )
-        existing_srv = await self.db.fetch_all("SELECT alias FROM servers")
-        if not existing_srv and self.settings.seed_sample_data:
-            async with self.db.transaction() as conn:
-                for srv in SEED_SERVERS:
-                    await conn.execute(
-                        """
-                        INSERT OR IGNORE INTO servers
-                        (alias, title, host_cmd, online, is_mock, probe_interval_sec, topology_json, last_probe_at, created_at)
-                        VALUES (?, ?, ?, ?, ?, 30, ?, ?, ?)
-                        """,
-                        (
-                            srv["id"],
-                            srv["title"],
-                            srv["host"],
-                            1 if srv["ready"] else 0,
-                            1 if srv.get("is_mock") else 0,
-                            json.dumps(srv["topology"], ensure_ascii=False),
-                            now if srv["ready"] else None,
-                            now,
-                        ),
-                    )
-
-    async def _seed_initial_workspace(self) -> None:
-        now = int(time.time() * 1000)
-        # 1. 写入算法配置、历史版本与演示草稿
-        base_ts = now - 86_400_000 * 10
-        step_idx = 0
-        for algo in SEED_ALGORITHMS:
-            algo_dir = self.root / "algos" / algo["id"]
-            (algo_dir / "drafts").mkdir(parents=True, exist_ok=True)
-            (algo_dir / "versions").mkdir(parents=True, exist_ok=True)
-            algo_meta = {
-                "id": algo["id"],
-                "name": algo["name"],
-                "description": algo["description"],
-                "lang": algo["lang"],
-                "tags": algo["tags"],
-                "build": algo["build"],
-                "launch": algo["launch"],
-            }
-            write_text_lf(algo_dir / "algo.json", json.dumps(algo_meta, ensure_ascii=False, indent=2) + "\n")
-
-            snapshots_by_ver: dict[str, dict[str, str]] = {}
-            for ver in algo["versions"]:
-                step_idx += 1
-                parent_id = ver["parent"]
-                base_files = snapshots_by_ver[parent_id] if parent_id else dict(algo["root_files"])
-                ver_files = mutate_seed_files(base_files, ver["id"]) if parent_id else base_files
-                snapshots_by_ver[ver["id"]] = ver_files
-
-                ver_dir = algo_dir / "versions" / ver["id"]
-                ver_dir.mkdir(parents=True, exist_ok=True)
-                for rel_name, content in ver_files.items():
-                    write_text_lf(ver_dir.joinpath(*rel_name.split("/")), content)
-
-                parent_dir = (algo_dir / "versions" / parent_id) if parent_id else None
-                patch_text = generate_unified_patch(parent_dir, ver_dir, parent_id or "empty", ver["id"])
-                created_at = base_ts + step_idx * 3600_000
-                ver_json = {
-                    "id": ver["id"],
-                    "parent_id": parent_id,
-                    "date": ver["date"],
-                    "auto": bool(ver.get("auto")),
-                    "created_at": created_at,
-                }
-                write_text_lf(ver_dir / "version.json", json.dumps(ver_json, ensure_ascii=False, indent=2) + "\n")
-                write_text_lf(ver_dir / "commit.md", ver["note"] + "\n")
-                write_text_lf(ver_dir / "diff.patch", patch_text)
-                for rel_name in ver_files:
-                    set_readonly(ver_dir.joinpath(*rel_name.split("/")))
-                for meta_file in ("version.json", "commit.md", "diff.patch"):
-                    set_readonly(ver_dir / meta_file)
-
-            for draft in algo["drafts"]:
-                draft_dir = algo_dir / "drafts" / draft["folder"]
-                draft_files = mutate_seed_files(snapshots_by_ver[draft["parent"]], draft["key"])
-                for rel_name, content in draft_files.items():
-                    write_text_lf(draft_dir.joinpath(*rel_name.split("/")), content)
-                write_text_lf(draft_dir / "commit.md", draft["summary"] + "\n")
-
-        # 2. 写入数据集 README.md + meta.json
-        for ds in SEED_DATASETS:
-            write_dataset_files(self.root, ds)
-
-        # 3. 写入任务草稿 JSON
-        for td in SEED_TASK_DRAFTS:
-            write_text_lf(
-                self.root / "tasks" / "drafts" / td["filename"],
-                json.dumps(td["payload"], ensure_ascii=False, indent=2) + "\n",
-            )
-
-        # 4. 写入报告 Markdown
-        for rep in SEED_REPORTS:
-            write_report_markdown(self.root, rep)
-
-        # 5. 初始化研究组、演示服务器与历史运行产物
-        await self._ensure_base_metadata_if_empty()
-
-        async with self.db.transaction() as conn:
-            for algo in SEED_ALGORITHMS:
-                await conn.execute(
-                    """
-                    INSERT OR IGNORE INTO algorithms
-                    (id, name, description, lang, tags_json, rel_path, build_cmd, launch_template, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        algo["id"],
-                        algo["name"],
-                        algo["description"],
-                        algo["lang"],
-                        json.dumps(algo["tags"], ensure_ascii=False),
-                        f"algos/{algo['id']}/",
-                        algo["build"],
-                        algo["launch"],
-                        now,
-                    ),
-                )
-            for ds in SEED_DATASETS:
-                await conn.execute(
-                    """
-                    INSERT OR IGNORE INTO datasets
-                    (id, name, data_type, size_label, description, tree_spec, loading_guide, tags_json, server_paths_json, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        ds["id"],
-                        ds["name"],
-                        ds["type"],
-                        ds["size"],
-                        ds["desc"],
-                        ds["tree"],
-                        ds["loading"],
-                        json.dumps(ds["tags"], ensure_ascii=False),
-                        json.dumps(ds["paths"], ensure_ascii=False),
-                        now,
-                    ),
-                )
-
-            for idx, run in enumerate(SEED_RUNS):
-                run_dir = self.root / "runs" / run["id"]
-                out_dir = run_dir / "output"
-                out_dir.mkdir(parents=True, exist_ok=True)
-                output_rel = f"runs/{run['id']}/output/"
-                write_text_lf(run_dir / "config.json", json.dumps(run["config"], ensure_ascii=False, indent=2) + "\n")
-                run_meta = {
-                    "run_id": run["id"],
-                    "algorithm_id": run["algo_id"],
-                    "version_id": run["version_id"],
-                    "server": run["executed_server"],
-                    "target_server": run["target_server"],
-                    "dataset_id": run["dataset_id"],
-                    "dataset_name": run["dataset_name"],
-                    "dataset_path": run["dataset_server_path"],
-                    "output_path": output_rel,
-                    "requested_numa_count": run["req_numa_count"],
-                    "numa_ids": run["bound_numa_ids"],
-                    "gpu_ids": run["bound_gpu_ids"],
-                    "binding": run["binding_label"],
-                    "elapsed": run["elapsed_label"],
-                    "exit_code": run["exit_code"],
-                    "status": run["state"],
-                    "date": run["date_label"],
-                }
-                write_text_lf(run_dir / "run_meta.json", json.dumps(run_meta, ensure_ascii=False, indent=2) + "\n")
-                if run.get("error_tail"):
-                    write_text_lf(run_dir / "error.log", run["error_tail"] + "\n")
-                if run.get("metrics") is not None:
-                    metrics_doc = {"summary": run["metrics"], "artifacts": run.get("artifacts") or {}}
-                    write_text_lf(out_dir / "metrics.json", json.dumps(metrics_doc, ensure_ascii=False, indent=2) + "\n")
-                    csv_text = build_seed_csv(run.get("csv_kind", ""), run["metrics"])
-                    write_text_lf(out_dir / "result.csv", csv_text)
-
-                created_ts = now - (len(SEED_RUNS) - idx) * 7200_000
-                await conn.execute(
-                    """
-                    INSERT OR IGNORE INTO runs
-                    (id, algo_id, version_id, dataset_id, dataset_name, dataset_server_path,
-                     target_server, executed_server, state, is_auto, req_gpu_count, req_numa_count,
-                     bound_numa_ids_json, bound_gpu_ids_json, binding_label, config_json,
-                     output_path, metrics_json, artifacts_json, exit_code, elapsed_sec, elapsed_label,
-                     date_label, error_tail, created_at, started_at, finished_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        run["id"],
-                        run["algo_id"],
-                        run["version_id"],
-                        run["dataset_id"],
-                        run["dataset_name"],
-                        run["dataset_server_path"],
-                        run["target_server"],
-                        run["executed_server"],
-                        run["state"],
-                        run["req_gpu_count"],
-                        run["req_numa_count"],
-                        json.dumps(run["bound_numa_ids"]),
-                        json.dumps(run["bound_gpu_ids"]),
-                        run["binding_label"],
-                        json.dumps(run["config"], ensure_ascii=False),
-                        output_rel,
-                        json.dumps(run["metrics"], ensure_ascii=False) if run.get("metrics") is not None else None,
-                        json.dumps(run.get("artifacts") or {}, ensure_ascii=False) if run.get("artifacts") is not None else None,
-                        run["exit_code"],
-                        run["elapsed_sec"],
-                        run["elapsed_label"],
-                        run["date_label"],
-                        run.get("error_tail"),
-                        created_ts,
-                        created_ts + 1000,
-                        created_ts + int(run["elapsed_sec"] * 1000),
-                    ),
-                )
-
-            # 写入演示队列项 (RUN-108 运行中 mock, RUN-109, RUN-110 排队中)
-            demo_queues = [
-                (
-                    "RUN-108", "vector-hnsw", "v0.4.1", "deep10m", "DEEP10M", "/data/bench/deep10m",
-                    "gpu-a100-01", "gpu-a100-01", "运行中", 1, 1, None, [0], [0], "NUMA 0 / GPU 0",
-                    {"ef_search": 96, "top_k": 10}, "02m 16s",
-                ),
-                (
-                    "RUN-109", "query-optimizer", "v1.2.0", "job", "JOB / IMDb", "/mnt/datasets/job",
-                    "cpu-numa-02", None, "排队中", 0, 1, None, [], [], "等待 1 个 NUMA 节点（可用 1）",
-                    {"limit": 113}, "",
-                ),
-                (
-                    "RUN-110", "vector-hnsw", "v0.4.1", "sift1m", "SIFT1M", "/data/bench/sift1m",
-                    "gpu-a100-01", None, "排队中", 2, 0, None, [], [], "等待 2 块 GPU（可用 0）",
-                    {"ef_search": 128, "top_k": 10}, "",
-                ),
-            ]
-            for q_idx, q in enumerate(demo_queues):
-                await conn.execute(
-                    """
-                    INSERT OR IGNORE INTO runs
-                    (id, algo_id, version_id, dataset_id, dataset_name, dataset_server_path,
-                     target_server, executed_server, state, is_auto, req_gpu_count, req_numa_count,
-                     req_numa_ids_json, bound_numa_ids_json, bound_gpu_ids_json, binding_label,
-                     config_json, output_path, elapsed_label, created_at, started_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        q[0], q[1], q[2], q[3], q[4], q[5],
-                        q[6], q[7], q[8], q[9], q[10],
-                        json.dumps(q[11]) if q[11] is not None else None,
-                        json.dumps(q[12]),
-                        json.dumps(q[13]),
-                        q[14],
-                        json.dumps(q[15], ensure_ascii=False),
-                        f"runs/{q[0]}/output/",
-                        q[16],
-                        now + q_idx * 1000,
-                        now if q[8] == "运行中" else None,
-                    ),
-                )
-        await self.db.set_kv("next_run_number", 111)
-
     async def scan_and_reconcile(self) -> dict[str, Any]:
         """扫描工作区目录，同步 SQLite 索引并刷新代码草稿与任务草稿。"""
         async with self._scan_lock:
             now = int(time.time() * 1000)
 
-            # 1. 同步算法与版本
             algos_root = self.root / "algos"
             disk_algos: list[dict[str, Any]] = []
             disk_versions: list[dict[str, Any]] = []
@@ -412,7 +127,11 @@ class WorkspaceManager:
                         except json.JSONDecodeError:
                             meta = {}
                     lang = meta.get("lang") if meta.get("lang") in ("C++", "Python") else "Python"
-                    default_launch = "python3 main.py {config_path} {output_path}" if lang == "Python" else "./build/main {config_path} {output_path}"
+                    default_launch = (
+                        "python3 main.py {config_path} {output_path}"
+                        if lang == "Python"
+                        else "./build/main {config_path} {output_path}"
+                    )
                     algo_record = {
                         "id": algo_id,
                         "name": str(meta.get("name") or algo_id),
@@ -425,7 +144,6 @@ class WorkspaceManager:
                     }
                     disk_algos.append(algo_record)
 
-                    # 版本扫描
                     versions_dir = entry / "versions"
                     accepted_sources: set[str] = set()
                     if versions_dir.is_dir():
@@ -446,8 +164,16 @@ class WorkspaceManager:
                                     vmeta = {}
                             commit_msg = read_small_text(ver_entry / "commit.md").strip()
                             st = ver_entry.stat()
-                            created_at = int(vmeta.get("created_at")) if isinstance(vmeta.get("created_at"), (int, float)) else int(st.st_mtime * 1000)
-                            date_label = str(vmeta.get("date")) if isinstance(vmeta.get("date"), str) and vmeta.get("date") else time.strftime("%m/%d", time.localtime(created_at / 1000))
+                            created_at = (
+                                int(vmeta.get("created_at"))
+                                if isinstance(vmeta.get("created_at"), (int, float))
+                                else int(st.st_mtime * 1000)
+                            )
+                            date_label = (
+                                str(vmeta.get("date"))
+                                if isinstance(vmeta.get("date"), str) and vmeta.get("date")
+                                else time.strftime("%m/%d", time.localtime(created_at / 1000))
+                            )
                             raw_parent = vmeta.get("parent_id")
                             parent_id = raw_parent if is_valid_version_id(raw_parent) and raw_parent != ver_entry.name else None
                             src = vmeta.get("source") if isinstance(vmeta.get("source"), dict) else None
@@ -468,14 +194,17 @@ class WorkspaceManager:
                                     "source_folder": src_folder,
                                     "source_revision": src_rev,
                                     "tree_revision": tree["revision"],
-                                    "diff_patch_rel": f"algos/{algo_id}/versions/{ver_entry.name}/diff.patch" if patch_path.is_file() else None,
+                                    "diff_patch_rel": (
+                                        f"algos/{algo_id}/versions/{ver_entry.name}/diff.patch"
+                                        if patch_path.is_file()
+                                        else None
+                                    ),
                                     "created_at": created_at,
                                 }
                             )
                         ver_items.sort(key=lambda item: (item["created_at"], item["version_id"]))
                         disk_versions.extend(ver_items)
 
-                    # 代码草稿扫描
                     drafts_dir = entry / "drafts"
                     if drafts_dir.is_dir():
                         for d_entry in drafts_dir.iterdir():
@@ -508,7 +237,6 @@ class WorkspaceManager:
 
             code_drafts.sort(key=lambda d: (-d["changedAt"], d["file"]))
 
-            # 2. 同步数据集 (从磁盘补充 DB 中未登记的目录)
             datasets_root = self.root / "datasets"
             disk_datasets: list[dict[str, Any]] = []
             if datasets_root.is_dir():
@@ -519,7 +247,6 @@ class WorkspaceManager:
                     if parsed_ds:
                         disk_datasets.append(parsed_ds)
 
-            # 3. 同步报告 (reports/*.md)
             reports_root = self.root / "reports"
             disk_reports: list[dict[str, Any]] = []
             if reports_root.is_dir():
@@ -530,7 +257,6 @@ class WorkspaceManager:
                     if rep:
                         disk_reports.append(rep)
 
-            # 4. 扫描任务草稿 (tasks/drafts/*.json)
             task_drafts_dir = self.root / "tasks" / "drafts"
             task_drafts: list[dict[str, Any]] = []
             if task_drafts_dir.is_dir():
@@ -593,7 +319,6 @@ class WorkspaceManager:
                     )
             task_drafts.sort(key=lambda d: (-d["changedAt"], d["file"]))
 
-            # 5. 事务落库同步
             async with self.db.transaction() as conn:
                 for algo in disk_algos:
                     existing = await self.db.fetch_one("SELECT id FROM algorithms WHERE id = ?", (algo["id"],))
@@ -617,7 +342,6 @@ class WorkspaceManager:
                             ),
                         )
 
-                # 刷新磁盘版本索引
                 for algo in disk_algos:
                     algo_vers = [v for v in disk_versions if v["algo_id"] == algo["id"]]
                     disk_ver_ids = {v["version_id"].lower() for v in algo_vers}
@@ -689,7 +413,6 @@ class WorkspaceManager:
                             ),
                         )
 
-                # 报告完整对齐磁盘
                 await conn.execute("DELETE FROM reports")
                 for rep in disk_reports:
                     await conn.execute(
@@ -711,7 +434,6 @@ class WorkspaceManager:
                         ),
                     )
 
-            # 补充任务草稿的算法与数据集标签信息
             algo_tags_map = {
                 row["id"]: json.loads(row["tags_json"])
                 for row in await self.db.fetch_all("SELECT id, tags_json FROM algorithms")
@@ -756,7 +478,6 @@ class WorkspaceManager:
         return items
 
     async def get_workspace_snapshot(self) -> dict[str, Any]:
-        """兼容原型的 /api/workspace 快照结构，同时包含任务草稿。"""
         dismissed = {
             row["draft_key"]: row["revision"]
             for row in await self.db.fetch_all("SELECT draft_key, revision FROM dismissed_drafts")
@@ -841,16 +562,19 @@ class WorkspaceManager:
         if algo_row is None:
             raise LabOpsError(404, f"找不到已登记算法 {algo_id}。")
 
+        normalized_parent = parent_id.strip() if isinstance(parent_id, str) and parent_id.strip() else None
+        normalized_parent_rev = expected_parent_rev if normalized_parent else None
+
         async with self._algo_lock(algo_id):
             result = await asyncio.to_thread(
                 archive_draft_to_version,
                 self.root,
                 algo_id=algo_id,
                 draft_folder=folder,
-                parent_id=parent_id,
+                parent_id=normalized_parent,
                 version_id=version_id,
                 expected_draft_rev=expected_draft_rev,
-                expected_parent_rev=expected_parent_rev,
+                expected_parent_rev=normalized_parent_rev,
                 message=message,
                 is_auto=is_auto,
             )

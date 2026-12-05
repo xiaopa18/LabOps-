@@ -231,6 +231,8 @@ export interface ModeState {
 }
 
 export interface BootstrapResponse {
+  isDemo?: boolean;
+  workspaceLabel?: string;
   workspaces: WorkspaceGroup[];
   activeGroup: string;
   tags: string[];

@@ -1,5 +1,6 @@
-# Runtime workspace & local SQLite state
+# Runtime workspace & isolated demo sandbox state
 exp_workspace/
+demo_workspace/
 *.db
 *.db-wal
 *.db-shm

@@ -217,6 +217,59 @@ class ServerManager:
         assert updated is not None
         return self.serialize_server_row(updated)
 
+    async def update_server(
+        self,
+        alias: str,
+        *,
+        title: str,
+        cpu_threshold: float,
+        gpu_threshold: float,
+    ) -> dict[str, Any]:
+        row = await self.db.fetch_one("SELECT * FROM servers WHERE alias = ?", (alias,))
+        if row is None:
+            raise LabOpsError(404, f"找不到服务器 {alias}。")
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                """
+                UPDATE servers
+                SET title = ?, cpu_threshold_pct = ?, gpu_threshold_pct = ?
+                WHERE alias = ?
+                """,
+                (title.strip() or row["title"], float(cpu_threshold), float(gpu_threshold), alias),
+            )
+        updated = await self.db.fetch_one("SELECT * FROM servers WHERE alias = ?", (alias,))
+        assert updated is not None
+        self.events.publish("server.probed", {"alias": alias})
+        return self.serialize_server_row(updated)
+
+    async def delete_server(self, alias: str) -> None:
+        row = await self.db.fetch_one("SELECT alias FROM servers WHERE alias = ?", (alias,))
+        if row is None:
+            raise LabOpsError(404, f"找不到服务器 {alias}。")
+        active_run = await self.db.fetch_one(
+            "SELECT id FROM runs WHERE (target_server = ? OR executed_server = ?) AND state IN ('排队中', '运行中')",
+            (alias, alias),
+        )
+        if active_run is not None:
+            raise LabOpsError(409, f"服务器 {alias} 仍有排队或运行中的任务 ({active_run['id']})，请先取消后再移除。")
+        hist_run = await self.db.fetch_one("SELECT id FROM runs WHERE target_server = ?", (alias,))
+        if hist_run is not None:
+            raise LabOpsError(409, f"服务器 {alias} 存在历史运行记录 ({hist_run['id']})，请先删除关联运行记录后再移除。")
+
+        # 同步清理数据集路径映射中的该主机条目
+        ds_rows = await self.db.fetch_all("SELECT id, server_paths_json FROM datasets")
+        async with self.db.transaction() as conn:
+            for d in ds_rows:
+                paths = json.loads(d["server_paths_json"] or "{}")
+                filtered = {k: v for k, v in paths.items() if k.lower() != alias.lower()}
+                if len(filtered) != len(paths):
+                    await conn.execute(
+                        "UPDATE datasets SET server_paths_json = ? WHERE id = ?",
+                        (json.dumps(filtered, ensure_ascii=False), d["id"]),
+                    )
+            await conn.execute("DELETE FROM servers WHERE alias = ?", (alias,))
+        self.events.publish("server.probed", {"deleted": alias})
+
     async def probe_server(self, alias: str) -> dict[str, Any]:
         row = await self.db.fetch_one("SELECT * FROM servers WHERE alias = ?", (alias,))
         if row is None:
@@ -225,8 +278,8 @@ class ServerManager:
         configured_hosts = list_ssh_config_hosts()
         now = int(time.time() * 1000)
 
-        # 若为初始内置演示节点且不在本机 ~/.ssh/config 中，则维持演示在线拓扑状态
-        if row["is_mock"] and alias not in configured_hosts:
+        # 仅在独立演示沙箱模式下，内置模拟节点维持模拟在线拓扑状态
+        if self.settings.is_demo and row["is_mock"] and alias not in configured_hosts:
             async with self.db.transaction() as conn:
                 await conn.execute(
                     "UPDATE servers SET last_probe_at = ? WHERE alias = ?",
@@ -320,7 +373,7 @@ class ServerManager:
         now = int(time.time() * 1000)
         time_label = time.strftime("%m-%d %H:%M", time.localtime(now / 1000))
         configured_hosts = list_ssh_config_hosts()
-        use_mock = bool(srv["isMock"] and alias not in configured_hosts)
+        use_mock = bool(self.settings.is_demo and srv["isMock"] and alias not in configured_hosts)
 
         remote_bench_dir = ""
         if not use_mock:
@@ -446,7 +499,7 @@ class ServerManager:
             return {"message": "当前没有可测的设备组合。", "count": 0, "pairBenchmarks": (await self.list_servers_state())["pairBenchmarks"]}
 
         configured_hosts = list_ssh_config_hosts()
-        use_mock = bool(srv["isMock"] and alias not in configured_hosts)
+        use_mock = bool(self.settings.is_demo and srv["isMock"] and alias not in configured_hosts)
         remote_bench_dir = ""
         if not use_mock:
             remote_bench_dir = await self._ensure_remote_bench_binaries(alias, need_gpu=(kind == "gpu"))

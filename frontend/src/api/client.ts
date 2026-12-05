@@ -1,3 +1,13 @@
+let currentApiEnv: 'prod' | 'demo' = 'prod';
+
+export function setActiveApiEnv(env: 'prod' | 'demo') {
+  currentApiEnv = env;
+}
+
+export function getActiveApiEnv(): 'prod' | 'demo' {
+  return currentApiEnv;
+}
+
 export class ApiError extends Error {
   status: number;
 
@@ -13,9 +23,15 @@ export async function apiRequest<T>(
     method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
     query?: Record<string, string | number | undefined | null>;
     body?: unknown;
+    envOverride?: 'prod' | 'demo';
   } = {},
 ): Promise<T> {
-  const { method = options.body !== undefined ? 'POST' : 'GET', query, body } = options;
+  const {
+    method = options.body !== undefined ? 'POST' : 'GET',
+    query,
+    body,
+    envOverride,
+  } = options;
   let url = `/api${path.startsWith('/') ? path : `/${path}`}`;
   if (query) {
     const params = new URLSearchParams();
@@ -28,9 +44,18 @@ export async function apiRequest<T>(
     if (qs) url += `?${qs}`;
   }
 
+  const headers: Record<string, string> = {};
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const effectiveEnv = envOverride ?? currentApiEnv;
+  if (effectiveEnv === 'demo') {
+    headers['X-LabOps-Env'] = 'demo';
+  }
+
   const response = await fetch(url, {
     method,
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    headers: Object.keys(headers).length ? headers : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 

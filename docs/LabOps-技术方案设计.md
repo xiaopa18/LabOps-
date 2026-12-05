@@ -99,20 +99,23 @@ LabOps/
 │       ├── remote_scripts/
 │       │   ├── probe_host.py          # 注入远端 python3/sh 执行的无状态单次硬件探测脚本
 │       │   └── runner_wrapper.sh.j2   # 远端 tmux + numactl + CUDA_VISIBLE_DEVICES 启动包装模板
-│       └── api/                       # 按模块拆分的 FastAPI Router (inbox/servers/algos/datasets/runs/mode/reports)
+│       ├── demo/                      # 物理隔离的模拟演示种子与沙箱初始化模块
+│       │   ├── seed_data.py
+│       │   └── seeder.py
+│       └── api/                       # 按模块拆分的 FastAPI Router (含双环境切换)
 ├── frontend/
 │   ├── package.json
 │   ├── vite.config.ts                 # 开发期代理 127.0.0.1:4185，生产构建输出至 backend/labops/static/
 │   └── src/
-│       ├── styles/
-│       │   ├── tokens.css             # 微明度色板、双环阴影、暗色字重补偿、弹簧曲线变量
-│       │   └── tdesign-overrides.css  # 去边框与紧凑 IDE 密度定制
-│       ├── composables/               # useSpringPane, useCopyFeedback, useEventStream, useStreamingText
-│       ├── components/                # SmoothFold, FileDiffViewer, VersionDag, DatasetTree, TaskJsonModal 等
-│       ├── stores/                    # Pinia 模块化状态仓库
+│       ├── styles/main.css            # 微明度色板、双环阴影、暗色字重补偿与聚光灯导览样式
+│       ├── tour/                      # 可复用、可扩展的聚光灯产品导览引擎 (Spotlight Product Tour)
+│       ├── composables/               # useSpringPane, useCopyFeedback
+│       ├── components/                # SmoothFold, FileDiffPanel, VersionDag, DatasetTree, LabModals 等
+│       ├── stores/labops.ts           # Pinia 状态仓库与正式/演示双环境切换
 │       ├── views/                     # 7 个一级视图 + 5 个独立子视图 (Diff/DAG/Benchmarks/RunDetail/Report)
-│       └── router/index.ts            # 完整兼容原型 Hash 深链路由规则
-├── exp_workspace/                     # 实验工作区根目录 (含 AGENT_PROTOCOL.md 与 .labops/labops.db)
+│       └── utils/route.ts             # 完整兼容原型 Hash 深链路由规则
+├── exp_workspace/                     # 正式实验工作区根目录 (默认纯净空白起步，含 AGENT_PROTOCOL.md)
+├── demo_workspace/                    # 按需挂载的物理隔离演示沙箱目录 (不污染正式环境)
 ├── prototype/                         # 现有交互原型 (保留作为交互与视觉验收基线)
 └── docs/                              # 规格说明与技术方案文档
 ```
@@ -462,9 +465,11 @@ stateDiagram-v2
 | **9. 物理弹簧性格** | 拖拽用过阻尼弹簧 `(1200/80)` 零回弹咬死；对勾用欠阻尼 `(380/18)` 微弹。 | `useOverdampedPane` 复用精确二阶常微分方程解析解（特征根 $-20, -60$）驱动收件箱左右分栏拖拽；勾选框与 Toast 确认图标统一应用 `380/18` 欠阻尼 `linear(...)` 弹簧曲线。 |
 | **10. 反馈自熄** | 复制对勾 `2.5s` 后自动淡出恢复。 | `useCopyFeedback(2500)` 管理路径复制按钮状态，点击后切换欠阻尼微弹对勾，`2500ms` 后平滑淡出恢复复制图标，剪贴板受限时回退手动复制框。 |
 
-**核心独立视图与路由状态保持**：
-- 从「待审阅收件箱」进入「逐文件 Diff 页（`#inbox/:id/diff`）」时，审阅表单中的**前驱版本、草稿新版本号、手动修改过的提交说明**保存在 `useInboxStore` 的按草稿 ID 索引的会话字典中，在 Diff 页切换前驱实时同步回表单，点击「返回草稿审阅」零丢失。
-- 版本演化 DAG 组件（`<VersionDag />`）基于拓扑分层布局算法绘制 SVG 有向无环图，区分普通归档节点与紫色 `auto` 自主冻结节点，支持大图横纵滚动与「在图中定位」平滑滚动居中。
+**核心独立视图、双环境隔离沙箱与聚光灯产品导览（Spotlight Product Tour）**：
+- **正式工作区与演示沙箱双池隔离（`RuntimePool`）**：后端维护常驻的正式实例（绑定 `exp_workspace/`，默认零模拟种子、禁用模拟调度与模拟接收接口）与按需创建的演示实例（绑定独立的 `demo_workspace/` 与 `demo_workspace/.labops/labops.db`）。前端通过 `X-LabOps-Env: demo` 请求头与 `?env=demo` SSE 流无缝切换，支持一键重置模拟数据与随时退回正式环境。
+- **可复用聚光灯产品导览子系统（`frontend/src/tour/`）**：采用「声明式剧本注册表（`registerScenario`）+ 异步 `beforeEnter`/`afterLeave` 路由联动钩子 + SVG `<mask>` 动态圆角镂空 + 四周透明交互围栏（支持 `allowInteraction` 直接操作镂空区内控件）+ `1200/80` 过阻尼弹簧焦点平滑位移 + 视口碰撞自适应方位翻转」设计，任何新增功能模块均可零侵入注册专属导览剧本。
+- **空白起步全生命周期管理**：支持登记/删除算法（含可选生成初始代码草稿骨架与 `parent = null` 无前驱初始基线归档）、研究组增删改、服务器空闲阈值配置与移除、数据集增删改、终态运行记录清理及在线撰写/删除 Markdown 报告。
+- **审阅表单会话保持与版本演化 DAG**：从「待审阅收件箱」进入「逐文件 Diff 页（`#inbox/:id/diff`）」时，前驱版本、新版本号与提交说明保存在按草稿 ID 索引的会话字典中，返回时零丢失；`<VersionDag />` 基于拓扑分层布局绘制 SVG 有向无环图，支持大图滚动与节点平滑定位。
 
 ---
 

@@ -1,6 +1,6 @@
 import { computed, reactive, ref } from 'vue';
 import { defineStore } from 'pinia';
-import { apiRequest } from '@/api/client';
+import { apiRequest, setActiveApiEnv } from '@/api/client';
 import type {
   AlgorithmItem,
   BootstrapResponse,
@@ -24,6 +24,9 @@ export interface DraftReviewSession {
 
 export const useLabOpsStore = defineStore('labops', () => {
   const ready = ref(false);
+  const isDemo = ref(false);
+  const workspaceLabel = ref('exp_workspace/');
+  const switchingEnv = ref(false);
   const connectionError = ref('');
   const scanningFolder = ref(false);
   const scannedAt = ref(0);
@@ -54,7 +57,6 @@ export const useLabOpsStore = defineStore('labops', () => {
     last: '',
   });
 
-  // 跨页面保留草稿审阅表单内容 (从逐文件 Diff 返回时不丢失)
   const draftSessions = reactive<Record<string, DraftReviewSession>>({});
 
   const toastMessage = ref('');
@@ -69,14 +71,16 @@ export const useLabOpsStore = defineStore('labops', () => {
     }, 3200);
   }
 
-  function syncDraftSessions(items: InboxItem[]) {
+  function syncDraftSessions(items: InboxItem[], algos: AlgorithmItem[] = algorithms.value) {
     for (const item of items) {
       if (item.type !== 'version') continue;
+      const algo = algos.find((a) => a.id === item.algo);
+      const hasVersions = Boolean(algo && algo.versions.length > 0);
       const existing = draftSessions[item.id];
       if (!existing) {
         draftSessions[item.id] = {
-          parent: item.parent || '',
-          version: item.version || '',
+          parent: item.parent || (hasVersions ? '' : '__ROOT__'),
+          version: item.version || (hasVersions ? '' : 'v0.1.0'),
           summary: item.summary || '',
           manualMessage: false,
         };
@@ -87,6 +91,8 @@ export const useLabOpsStore = defineStore('labops', () => {
   }
 
   function applyBootstrap(data: BootstrapResponse) {
+    isDemo.value = Boolean(data.isDemo);
+    workspaceLabel.value = data.workspaceLabel || (isDemo.value ? 'demo_workspace/' : 'exp_workspace/');
     workspaces.value = data.workspaces;
     activeGroup.value = data.activeGroup;
     tags.value = data.tags;
@@ -98,7 +104,7 @@ export const useLabOpsStore = defineStore('labops', () => {
     probeInterval.value = data.probeInterval;
     probeTime.value = data.probeTime;
     inbox.value = data.inbox;
-    syncDraftSessions(data.inbox);
+    syncDraftSessions(data.inbox, data.algorithms);
     runs.value = data.runs;
     reports.value = data.reports;
     Object.assign(mode, data.mode);
@@ -116,6 +122,58 @@ export const useLabOpsStore = defineStore('labops', () => {
     }
   }
 
+  async function enterDemoSandbox() {
+    if (isDemo.value) return;
+    switchingEnv.value = true;
+    try {
+      const data = await apiRequest<BootstrapResponse>('/demo/enter', {
+        method: 'POST',
+        body: {},
+        envOverride: 'demo',
+      });
+      setActiveApiEnv('demo');
+      for (const k of Object.keys(draftSessions)) delete draftSessions[k];
+      applyBootstrap(data);
+      reconnectEvents();
+      notify('已进入独立演示沙箱 (demo_workspace/)');
+    } finally {
+      switchingEnv.value = false;
+    }
+  }
+
+  async function resetDemoSandbox() {
+    switchingEnv.value = true;
+    try {
+      const data = await apiRequest<BootstrapResponse>('/demo/reset', {
+        method: 'POST',
+        body: {},
+        envOverride: 'demo',
+      });
+      setActiveApiEnv('demo');
+      for (const k of Object.keys(draftSessions)) delete draftSessions[k];
+      applyBootstrap(data);
+      reconnectEvents();
+      notify('演示沙箱数据已重置为初始状态');
+    } finally {
+      switchingEnv.value = false;
+    }
+  }
+
+  async function exitDemoSandbox() {
+    if (!isDemo.value) return;
+    switchingEnv.value = true;
+    try {
+      setActiveApiEnv('prod');
+      for (const k of Object.keys(draftSessions)) delete draftSessions[k];
+      const data = await apiRequest<BootstrapResponse>('/bootstrap', { envOverride: 'prod' });
+      applyBootstrap(data);
+      reconnectEvents();
+      notify('已退出模拟沙箱，回到正式工作区 (exp_workspace/)');
+    } finally {
+      switchingEnv.value = false;
+    }
+  }
+
   async function refreshInbox(manual = false) {
     if (manual) scanningFolder.value = true;
     try {
@@ -126,9 +184,9 @@ export const useLabOpsStore = defineStore('labops', () => {
         reports: ReportItem[];
         scannedAt: number;
       }>('/inbox/refresh', { method: 'POST', body: {} });
-      inbox.value = res.items;
-      syncDraftSessions(res.items);
       algorithms.value = res.algorithms;
+      inbox.value = res.items;
+      syncDraftSessions(res.items, res.algorithms);
       datasets.value = res.datasets;
       reports.value = res.reports;
       scannedAt.value = res.scannedAt;
@@ -142,7 +200,8 @@ export const useLabOpsStore = defineStore('labops', () => {
 
   function connectEvents() {
     if (eventSource) return;
-    eventSource = new EventSource('/api/events');
+    const sseUrl = isDemo.value ? '/api/events?env=demo' : '/api/events';
+    eventSource = new EventSource(sseUrl);
     eventSource.addEventListener('inbox.updated', () => {
       void refreshInbox(false);
     });
@@ -200,6 +259,11 @@ export const useLabOpsStore = defineStore('labops', () => {
   function disconnectEvents() {
     eventSource?.close();
     eventSource = null;
+  }
+
+  function reconnectEvents() {
+    disconnectEvents();
+    connectEvents();
   }
 
   async function selectGroup(groupId: string) {
@@ -281,13 +345,16 @@ export const useLabOpsStore = defineStore('labops', () => {
 
   const folderStatusLabel = computed(() => {
     if (connectionError.value) return '';
-    if (!scannedAt.value) return '正在连接 exp_workspace/';
+    if (!scannedAt.value) return `正在连接 ${workspaceLabel.value}`;
     const t = new Date(scannedAt.value).toLocaleTimeString('zh-CN', { hour12: false });
-    return `exp_workspace/ · 自动扫描 · ${t}`;
+    return `${workspaceLabel.value} · 自动扫描 · ${t}`;
   });
 
   return {
     ready,
+    isDemo,
+    workspaceLabel,
+    switchingEnv,
     connectionError,
     scanningFolder,
     scannedAt,
@@ -311,6 +378,9 @@ export const useLabOpsStore = defineStore('labops', () => {
     toastMessage,
     notify,
     bootstrap,
+    enterDemoSandbox,
+    resetDemoSandbox,
+    exitDemoSandbox,
     refreshInbox,
     connectEvents,
     disconnectEvents,

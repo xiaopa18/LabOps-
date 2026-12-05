@@ -15,14 +15,16 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   navigate: [hash: string];
+  openCreateAlgo: [];
   openProgram: [algo: AlgorithmItem];
-  openPrepare: [payload: { algorithm: AlgorithmItem; parent: AlgorithmVersion }];
+  openDeleteAlgo: [algo: AlgorithmItem];
+  openPrepare: [payload: { algorithm: AlgorithmItem; parent?: AlgorithmVersion }];
 }>();
 
 const store = useLabOpsStore();
 
 const search = ref('');
-const selectedAlgoId = ref('vector-hnsw');
+const selectedAlgoId = ref('');
 const selectedVersionId = ref('');
 const compareLayout = ref<'unified' | 'split'>('unified');
 const compareLoading = ref(false);
@@ -43,8 +45,21 @@ const currentAlgo = computed<AlgorithmItem | undefined>(() => {
   if (props.route.view === 'versions' || props.route.view === 'version-diff') {
     return store.algorithms.find((a) => a.id === props.route.id);
   }
-  return visibleAlgorithms.value.find((a) => a.id === selectedAlgoId.value) || visibleAlgorithms.value[0];
+  return (
+    visibleAlgorithms.value.find((a) => a.id === selectedAlgoId.value) ||
+    visibleAlgorithms.value[0]
+  );
 });
+
+watch(
+  visibleAlgorithms,
+  (list) => {
+    if (list.length && !list.some((a) => a.id === selectedAlgoId.value)) {
+      selectedAlgoId.value = list[0].id;
+    }
+  },
+  { immediate: true },
+);
 
 watch(
   currentAlgo,
@@ -52,7 +67,8 @@ watch(
     if (!algo) return;
     if (!algo.versions.some((v) => v.id === selectedVersionId.value)) {
       const latestManual = [...algo.versions].reverse().find((v) => !v.auto);
-      selectedVersionId.value = latestManual?.id || algo.versions[algo.versions.length - 1]?.id || '';
+      selectedVersionId.value =
+        latestManual?.id || algo.versions[algo.versions.length - 1]?.id || '';
     }
   },
   { immediate: true },
@@ -148,15 +164,27 @@ async function locateInGraph(verId: string) {
     behavior: 'smooth',
   });
 }
+
+function selectAlgo(algo: AlgorithmItem) {
+  selectedAlgoId.value = algo.id;
+}
+
+defineExpose({ selectAlgo });
 </script>
 
 <template>
   <section v-if="route.view === 'algorithms' || route.view === 'versions'" aria-label="算法库">
     <div class="section-heading">
-      <label v-if="route.view === 'algorithms'" class="search-box">
-        <LabIcon name="search" />
-        <input v-model="search" placeholder="搜索算法或标签" aria-label="搜索算法" />
-      </label>
+      <template v-if="route.view === 'algorithms'">
+        <label class="search-box">
+          <LabIcon name="search" />
+          <input v-model="search" placeholder="搜索算法或标签" aria-label="搜索算法" />
+        </label>
+        <TButton variant="outline" theme="primary" @click="emit('openCreateAlgo')">
+          <template #icon><LabIcon name="plus" /></template>
+          登记算法
+        </TButton>
+      </template>
       <a v-else class="text-button" href="#algorithms" @click.prevent="emit('navigate', 'algorithms')">
         返回算法库
       </a>
@@ -181,11 +209,11 @@ async function locateInGraph(verId: string) {
         </button>
       </section>
 
-      <section class="panel graph-panel">
+      <section data-tour="algo-dag" class="panel graph-panel">
         <div class="graph-head">
           <div>
             <h2>{{ currentAlgo.name }}</h2>
-            <p>{{ currentAlgo.description }}</p>
+            <p>{{ currentAlgo.description || '尚未填写算法说明。' }}</p>
             <code>{{ currentAlgo.path }}</code>
             <div class="tag-list">
               <span v-for="tag in currentAlgo.tags" :key="tag" class="mini-tag">{{ tag }}</span>
@@ -193,16 +221,22 @@ async function locateInGraph(verId: string) {
           </div>
           <div class="button-row wrap">
             <TButton
-              v-if="currentVersion"
               variant="outline"
               @click="emit('openPrepare', { algorithm: currentAlgo, parent: currentVersion })"
-            >准备更新</TButton>
+            >{{ currentVersion ? '准备更新' : '放入初始草稿' }}</TButton>
             <TButton variant="outline" @click="emit('openProgram', currentAlgo)">程序配置</TButton>
+            <button
+              type="button"
+              class="text-button danger-text"
+              @click="emit('openDeleteAlgo', currentAlgo)"
+            >删除</button>
             <a
-              v-if="route.view === 'algorithms'"
+              v-if="route.view === 'algorithms' && currentAlgo.versions.length"
               class="text-button"
               :href="`#algorithms/${encodeURIComponent(currentAlgo.id)}/versions`"
-              @click.prevent="emit('navigate', `algorithms/${encodeURIComponent(currentAlgo.id)}/versions`)"
+              @click.prevent="
+                emit('navigate', `algorithms/${encodeURIComponent(currentAlgo.id)}/versions`)
+              "
             >
               <LabIcon name="external" />查看完整版本图
             </a>
@@ -223,11 +257,16 @@ async function locateInGraph(verId: string) {
             >版本对比</button>
           </div>
           <VersionDag
+            v-if="currentAlgo.versions.length"
             :versions="currentAlgo.versions"
             :active="selectedVersionId"
             :wide="route.view === 'versions'"
             @choose="selectedVersionId = $event"
           />
+          <p v-else class="info-box">
+            此算法尚无已归档版本。请将初始代码放入
+            <code>exp_workspace/{{ currentAlgo.path }}drafts/&lt;目录名&gt;/</code>，前往收件箱归档首个基线版本。
+          </p>
         </div>
 
         <div v-if="currentVersion" class="graph-footer">
@@ -277,7 +316,19 @@ async function locateInGraph(verId: string) {
 
     <div v-else class="panel empty">
       <LabIcon name="box" />
-      <p>{{ route.view === 'versions' ? '找不到此算法。' : '没有符合条件的算法。' }}</p>
+      <h2>{{ route.view === 'versions' ? '找不到此算法' : '尚未登记任何算法' }}</h2>
+      <p v-if="route.view === 'algorithms'">
+        点击「登记算法」创建 C++ 或 Python 实验程序目录，或直接在
+        <code>exp_workspace/algos/</code> 下新建算法目录。
+      </p>
+      <TButton
+        v-if="route.view === 'algorithms'"
+        theme="primary"
+        @click="emit('openCreateAlgo')"
+      >
+        <template #icon><LabIcon name="plus" /></template>
+        登记第一个算法
+      </TButton>
     </div>
   </section>
 

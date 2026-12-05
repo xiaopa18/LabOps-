@@ -10,6 +10,8 @@ import { useLabOpsStore } from '@/stores/labops';
 import type { DiffFileEntry, InboxItem } from '@/types/labops';
 import type { ParsedRoute } from '@/utils/route';
 
+const ROOT_BASE_TOKEN = '__ROOT__';
+
 const props = defineProps<{
   route: ParsedRoute;
 }>();
@@ -22,7 +24,8 @@ const emit = defineEmits<{
 
 const store = useLabOpsStore();
 const reviewGridRef = ref<HTMLElement | null>(null);
-const { inboxWidth, resizing, startDrag, moveDrag, finishDrag, onDividerKeydown } = useSpringPane(reviewGridRef);
+const { inboxWidth, resizing, startDrag, moveDrag, finishDrag, onDividerKeydown } =
+  useSpringPane(reviewGridRef);
 const { copiedValue, copyText } = useCopyFeedback(2500);
 
 const inboxFilter = ref<'all' | 'version' | 'task'>('all');
@@ -48,7 +51,8 @@ const diffState = ref<{
   parentRevision: '',
 });
 
-const VERSION_ID_PATTERN = /^(?!(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$))[a-z0-9][a-z0-9._+\-]{0,79}$/i;
+const VERSION_ID_PATTERN =
+  /^(?!(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$))[a-z0-9][a-z0-9._+\-]{0,79}$/i;
 const STATUS_LABELS: Record<string, string> = {
   added: '新增',
   modified: '修改',
@@ -58,7 +62,9 @@ const STATUS_LABELS: Record<string, string> = {
 
 const filteredInbox = computed(() => store.inbox.filter((item) => store.jobMatchesGroup(item)));
 const visibleInbox = computed(() =>
-  filteredInbox.value.filter((item) => inboxFilter.value === 'all' || item.type === inboxFilter.value),
+  filteredInbox.value.filter(
+    (item) => inboxFilter.value === 'all' || item.type === inboxFilter.value,
+  ),
 );
 
 const overviewCards = computed(() => [
@@ -94,12 +100,20 @@ watch(
   { immediate: true },
 );
 
+const reviewAlgorithm = computed(() =>
+  selected.value?.type === 'version'
+    ? store.algorithms.find((a) => a.id === selected.value?.algo)
+    : undefined,
+);
+const reviewVersions = computed(() => reviewAlgorithm.value?.versions || []);
+
 const currentSession = computed(() => {
   if (!selected.value || selected.value.type !== 'version') return null;
   if (!store.draftSessions[selected.value.id]) {
+    const hasVers = reviewVersions.value.length > 0;
     store.draftSessions[selected.value.id] = {
-      parent: selected.value.parent || '',
-      version: selected.value.version || '',
+      parent: selected.value.parent || (hasVers ? '' : ROOT_BASE_TOKEN),
+      version: selected.value.version || (hasVers ? '' : 'v0.1.0'),
       summary: selected.value.summary || '',
       manualMessage: false,
     };
@@ -107,18 +121,25 @@ const currentSession = computed(() => {
   return store.draftSessions[selected.value.id];
 });
 
-const reviewAlgorithm = computed(() =>
-  selected.value?.type === 'version' ? store.algorithms.find((a) => a.id === selected.value?.algo) : undefined,
+const isRootBaselineSelected = computed(
+  () => currentSession.value?.parent === ROOT_BASE_TOKEN,
 );
-const reviewVersions = computed(() => reviewAlgorithm.value?.versions || []);
+
 const reviewParent = computed(() =>
   reviewVersions.value.find((v) => v.id === currentSession.value?.parent),
+);
+
+const hasValidBaseChoice = computed(() =>
+  Boolean(isRootBaselineSelected.value || reviewParent.value),
 );
 
 watch(
   () => [props.route.view, props.route.from, selected.value?.id] as const,
   ([view, fromVer]) => {
-    if (view === 'draft-diff' && fromVer && currentSession.value && reviewVersions.value.some((v) => v.id === fromVer)) {
+    if (view !== 'draft-diff' || !currentSession.value) return;
+    if (fromVer === ROOT_BASE_TOKEN) {
+      currentSession.value.parent = ROOT_BASE_TOKEN;
+    } else if (fromVer && reviewVersions.value.some((v) => v.id === fromVer)) {
       currentSession.value.parent = fromVer;
     }
   },
@@ -127,8 +148,7 @@ watch(
 
 async function loadDraftDiff() {
   const draft = selected.value;
-  const parent = reviewParent.value;
-  if (!draft || draft.type !== 'version' || !draft.folder || !parent) {
+  if (!draft || draft.type !== 'version' || !draft.folder || !hasValidBaseChoice.value) {
     diffState.value = {
       loading: false,
       error: '',
@@ -139,6 +159,7 @@ async function loadDraftDiff() {
     };
     return;
   }
+  const parentParam = isRootBaselineSelected.value ? '' : reviewParent.value?.id || '';
   diffState.value.loading = true;
   diffState.value.error = '';
   try {
@@ -148,7 +169,7 @@ async function loadDraftDiff() {
       draftRevision: string;
       parentRevision: string;
     }>('/diff/draft', {
-      query: { algo: draft.algo, folder: draft.folder, parent: parent.id },
+      query: { algo: draft.algo, folder: draft.folder, parent: parentParam },
     });
     diffState.value = {
       loading: false,
@@ -171,7 +192,12 @@ async function loadDraftDiff() {
 }
 
 watch(
-  () => [selected.value?.id, selected.value?.revision, reviewParent.value?.id] as const,
+  () =>
+    [
+      selected.value?.id,
+      selected.value?.revision,
+      currentSession.value?.parent,
+    ] as const,
   () => {
     reviewNotice.value = '';
     void loadDraftDiff();
@@ -183,13 +209,14 @@ const versionNumberError = computed(() => {
   const id = currentSession.value?.version?.trim() || '';
   if (!id) return '';
   if (!VERSION_ID_PATTERN.test(id) || id.endsWith('.')) return '请输入有效版本号，例如 v0.4.2。';
-  if (reviewVersions.value.some((v) => v.id.toLowerCase() === id.toLowerCase())) return '该版本号已存在。';
+  if (reviewVersions.value.some((v) => v.id.toLowerCase() === id.toLowerCase()))
+    return '该版本号已存在。';
   return '';
 });
 
 const readyToSubmit = computed(() =>
   Boolean(
-    reviewParent.value &&
+    hasValidBaseChoice.value &&
       diffState.value.files.length > 0 &&
       currentSession.value?.version?.trim() &&
       !versionNumberError.value &&
@@ -200,9 +227,9 @@ const readyToSubmit = computed(() =>
 
 const diffEmptyMessage = computed(() => {
   if (diffState.value.error) return diffState.value.error;
-  if (!reviewParent.value) return '选择前驱版本后查看代码变更。';
+  if (!hasValidBaseChoice.value) return '选择前驱版本（或初始基线）后查看代码变更。';
   if (diffState.value.loading) return '正在读取代码…';
-  return '与此前驱相比没有文件变更。';
+  return '与所选基线相比没有文件变更。';
 });
 
 function draftDiffHash(draft: InboxItem, file?: string): string {
@@ -219,9 +246,9 @@ function openDraftDiff(draft: InboxItem, file?: string) {
   emit('navigate', draftDiffHash(draft, file));
 }
 
-function changeDraftDiffParent(parentId: string) {
+function changeDraftDiffParent(parentChoice: string) {
   if (!selected.value || !currentSession.value) return;
-  currentSession.value.parent = parentId;
+  currentSession.value.parent = parentChoice;
   emit('navigate', draftDiffHash(selected.value, props.route.file));
 }
 
@@ -239,10 +266,10 @@ function returnToDraft() {
 async function submitVersion() {
   const draft = selected.value;
   const sess = currentSession.value;
-  const parent = reviewParent.value;
-  if (!draft || !sess || !parent || !draft.folder || !readyToSubmit.value) return;
+  if (!draft || !sess || !draft.folder || !readyToSubmit.value) return;
 
   const newVer = sess.version.trim();
+  const actualParent = isRootBaselineSelected.value ? null : reviewParent.value?.id || null;
   submittingVersion.value = true;
   reviewNotice.value = '';
   try {
@@ -254,16 +281,19 @@ async function submitVersion() {
       body: {
         algo: draft.algo,
         folder: draft.folder,
-        parent: parent.id,
+        parent: actualParent,
         version: newVer,
         revision: diffState.value.draftRevision || draft.revision,
-        parentRevision: diffState.value.parentRevision,
+        parentRevision: diffState.value.parentRevision || '',
         message: sess.summary || '',
       },
     });
     store.algorithms = res.algorithms;
     await store.refreshInbox(false);
-    const compareQuery = new URLSearchParams({ base: parent.id, head: newVer }).toString();
+    const compareQuery = new URLSearchParams({
+      base: actualParent || '',
+      head: newVer,
+    }).toString();
     submittedReceipt.value = {
       version: newVer,
       path: res.result.path,
@@ -366,6 +396,7 @@ async function clearModeNotice() {
 
     <div
       ref="reviewGridRef"
+      data-tour="inbox-workspace"
       class="review-layout"
       :class="{ resizing }"
       :style="inboxWidth === null ? undefined : { '--inbox-width': `${inboxWidth}px` }"
@@ -401,7 +432,7 @@ async function clearModeNotice() {
         </div>
         <div v-else class="empty compact">
           <LabIcon name="inbox" />
-          <p>没有符合条件的草稿</p>
+          <p>没有待审草稿</p>
         </div>
         <div v-if="!store.activeGroup && store.inbox.length === 0" class="inbox-footer">
           <LabIcon name="check" />
@@ -469,11 +500,18 @@ async function clearModeNotice() {
               <label>
                 前驱版本
                 <select
-                  :value="reviewParent?.id || ''"
+                  :value="currentSession.parent"
                   :disabled="submittingVersion"
                   @change="currentSession.parent = ($event.target as HTMLSelectElement).value"
                 >
-                  <option value="" disabled>选择已归档的版本</option>
+                  <option value="" disabled>选择前驱或初始基线</option>
+                  <option :value="ROOT_BASE_TOKEN">
+                    {{
+                      reviewVersions.length
+                        ? '无前驱（新建独立基线）'
+                        : '无前驱（作为初始基线版本）'
+                    }}
+                  </option>
                   <option v-for="v in reviewVersions" :key="v.id" :value="v.id">{{ v.id }}</option>
                 </select>
               </label>
@@ -483,7 +521,7 @@ async function clearModeNotice() {
                   :value="currentSession.version"
                   :disabled="submittingVersion"
                   :aria-invalid="Boolean(versionNumberError)"
-                  placeholder="例如 v0.4.2"
+                  placeholder="例如 v0.1.0"
                   maxlength="80"
                   autocomplete="off"
                   spellcheck="false"
@@ -492,7 +530,6 @@ async function clearModeNotice() {
               </label>
             </div>
             <p v-if="versionNumberError" class="error-message" role="status">{{ versionNumberError }}</p>
-            <p v-if="!reviewVersions.length" class="subtle">此算法暂无已归档版本可作为前驱。</p>
 
             <label class="commit-label">
               <span>提交说明 <small class="subtle">选填</small></span>
@@ -610,8 +647,13 @@ async function clearModeNotice() {
 
       <section v-else class="panel empty review-empty">
         <LabIcon name="inbox" />
-        <h2>没有待审阅草稿</h2>
-        <p>切换草稿类型或研究组，查看其他草稿。</p>
+        <h2>当前没有待审阅草稿</h2>
+        <p>
+          前往「算法库」登记算法并将代码写入 <code>algos/&lt;ID&gt;/drafts/</code>，或点击顶部「演示导览」体验模拟沙箱。
+        </p>
+        <div class="button-row" style="margin-top: 4px">
+          <TButton variant="outline" @click="emit('navigate', 'algorithms')">前往算法库</TButton>
+        </div>
       </section>
     </div>
   </template>
@@ -629,16 +671,23 @@ async function clearModeNotice() {
       </a>
     </div>
 
-    <template v-if="selected">
+    <template v-if="selected && currentSession">
       <div class="version-compare-toolbar">
         <label>
           前驱版本
           <select
             class="field-select"
-            :value="reviewParent?.id || ''"
+            :value="currentSession.parent"
             @change="changeDraftDiffParent(($event.target as HTMLSelectElement).value)"
           >
-            <option value="" disabled>选择已归档的版本</option>
+            <option value="" disabled>选择前驱或初始基线</option>
+            <option :value="ROOT_BASE_TOKEN">
+              {{
+                reviewVersions.length
+                  ? '无前驱（新建独立基线）'
+                  : '无前驱（作为初始基线版本）'
+              }}
+            </option>
             <option v-for="v in reviewVersions" :key="v.id" :value="v.id">{{ v.id }}</option>
           </select>
         </label>
@@ -656,9 +705,7 @@ async function clearModeNotice() {
         :files="diffState.files"
         :initial-file="route.file"
       />
-      <p v-else class="info-box">
-        {{ reviewVersions.length ? diffEmptyMessage : '此算法暂无已归档版本可作为前驱。' }}
-      </p>
+      <p v-else class="info-box">{{ diffEmptyMessage }}</p>
     </template>
     <p v-else class="info-box">此草稿已离开待审阅收件箱。</p>
   </section>

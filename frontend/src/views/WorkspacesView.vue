@@ -6,6 +6,7 @@ import type { WorkspaceGroup } from '@/types/labops';
 
 const emit = defineEmits<{
   openWorkspace: [item?: WorkspaceGroup];
+  openDeleteWorkspace: [item: WorkspaceGroup];
 }>();
 
 const store = useLabOpsStore();
@@ -21,7 +22,7 @@ const store = useLabOpsStore();
       </TButton>
     </div>
 
-    <div class="panel table-wrap">
+    <div v-if="store.workspaces.length" class="panel table-wrap">
       <table aria-label="研究组列表">
         <thead>
           <tr>
@@ -66,11 +67,28 @@ const store = useLabOpsStore();
                 >
                   取消筛选
                 </button>
+                <button
+                  type="button"
+                  class="text-button danger-text"
+                  @click="emit('openDeleteWorkspace', ws)"
+                >
+                  删除
+                </button>
               </div>
             </td>
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <div v-else class="panel empty">
+      <LabIcon name="folder" />
+      <h2>尚未创建研究组</h2>
+      <p>研究组由一组必需标签构成，用于聚焦特定方向的算法、数据集、实验与报告。</p>
+      <TButton variant="outline" theme="primary" @click="emit('openWorkspace')">
+        <template #icon><LabIcon name="plus" /></template>
+        创建第一个研究组
+      </TButton>
     </div>
   </section>
 </template>

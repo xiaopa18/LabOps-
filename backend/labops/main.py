@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ from .domain.reconciler import WorkspaceManager
 from .domain.scheduler import RunScheduler
 from .domain.server_manager import ServerManager
 from .domain.ssh_transport import SSHTransport
+from .domain.workspace_fs import safe_rmtree
 from .errors import LabOpsError
 from .events import EventBus
 
@@ -36,13 +38,10 @@ class ServiceContainer:
     catalog: CatalogManager
     scheduler: RunScheduler
     auto_mode: AutoModeManager
+    workers_started: bool = False
 
-
-def create_app(settings: LabOpsSettings | None = None, *, start_workers: bool = True) -> FastAPI:
-    cfg = settings or LabOpsSettings.from_env()
-
-    @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    @classmethod
+    async def create(cls, cfg: LabOpsSettings, *, start_workers: bool = True) -> "ServiceContainer":
         db = Database(cfg.db_path)
         await db.connect()
         events = EventBus()
@@ -54,7 +53,7 @@ def create_app(settings: LabOpsSettings | None = None, *, start_workers: bool = 
         scheduler = RunScheduler(cfg, db, ssh, workspace, servers, events)
         auto_mode = AutoModeManager(cfg, db, workspace, scheduler, events)
 
-        app.state.container = ServiceContainer(
+        inst = cls(
             settings=cfg,
             db=db,
             events=events,
@@ -64,27 +63,88 @@ def create_app(settings: LabOpsSettings | None = None, *, start_workers: bool = 
             catalog=catalog,
             scheduler=scheduler,
             auto_mode=auto_mode,
+            workers_started=start_workers,
         )
-
         if start_workers:
             await workspace.start_background_watchers()
-            await servers.start_background_prober()
-            await scheduler.start_background_workers()
+            if not cfg.is_demo:
+                await servers.start_background_prober()
+                await scheduler.start_background_workers()
             await auto_mode.start_background_consumer()
+        return inst
 
+    async def shutdown(self) -> None:
+        if self.workers_started:
+            await self.auto_mode.stop_background_consumer()
+            if not self.settings.is_demo:
+                await self.scheduler.stop_background_workers()
+                await self.servers.stop_background_prober()
+            await self.workspace.stop_background_watchers()
+        await self.db.close()
+
+
+class RuntimePool:
+    """管理正式工作区 (exp_workspace/) 与按需挂载的独立演示沙箱 (demo_workspace/)。"""
+
+    def __init__(self, settings: LabOpsSettings, *, start_workers: bool = True) -> None:
+        self.settings = settings
+        self.start_workers = start_workers
+        self.prod: ServiceContainer | None = None
+        self.demo: ServiceContainer | None = None
+        self._demo_lock = asyncio.Lock()
+
+    async def startup(self) -> None:
+        self.prod = await ServiceContainer.create(self.settings, start_workers=self.start_workers)
+
+    async def get_prod(self) -> ServiceContainer:
+        assert self.prod is not None
+        return self.prod
+
+    async def get_or_start_demo(self) -> ServiceContainer:
+        async with self._demo_lock:
+            if self.demo is None:
+                demo_cfg = self.settings.for_demo_sandbox()
+                self.demo = await ServiceContainer.create(demo_cfg, start_workers=self.start_workers)
+            return self.demo
+
+    async def reset_demo(self) -> ServiceContainer:
+        async with self._demo_lock:
+            if self.demo is not None:
+                await self.demo.shutdown()
+                self.demo = None
+            demo_root = self.settings.demo_workspace_root
+            if demo_root.exists():
+                await asyncio.to_thread(safe_rmtree, demo_root)
+            demo_cfg = self.settings.for_demo_sandbox()
+            self.demo = await ServiceContainer.create(demo_cfg, start_workers=self.start_workers)
+            return self.demo
+
+    async def shutdown(self) -> None:
+        if self.demo is not None:
+            await self.demo.shutdown()
+            self.demo = None
+        if self.prod is not None:
+            await self.prod.shutdown()
+            self.prod = None
+
+
+def create_app(settings: LabOpsSettings | None = None, *, start_workers: bool = True) -> FastAPI:
+    cfg = settings or LabOpsSettings.from_env()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        pool = RuntimePool(cfg, start_workers=start_workers)
+        await pool.startup()
+        app.state.pool = pool
+        app.state.container = pool.prod
         try:
             yield
         finally:
-            if start_workers:
-                await auto_mode.stop_background_consumer()
-                await scheduler.stop_background_workers()
-                await servers.stop_background_prober()
-                await workspace.stop_background_watchers()
-            await db.close()
+            await pool.shutdown()
 
     app = FastAPI(
         title="LabOps",
-        version="0.1.0",
+        version="0.2.0",
         description="本地云端科研实验管理平台",
         lifespan=lifespan,
     )
@@ -96,7 +156,6 @@ def create_app(settings: LabOpsSettings | None = None, *, start_workers: bool = 
         if not host or not ALLOWED_HOST_RE.match(host):
             return JSONResponse(status_code=403, content={"error": "本地工作区只接受本机同源请求。"})
         if origin and origin not in (f"http://{host}", f"https://{host}"):
-            # 允许 Vite 本地开发端口转发时的同机 localhost origin
             if not re.match(r"^http://(?:127\.0\.0\.1|localhost)(?::\d+)?$", origin):
                 return JSONResponse(status_code=403, content={"error": "拒绝跨源请求访问本地工作区服务。"})
         response = await call_next(request)
@@ -120,13 +179,17 @@ def create_app(settings: LabOpsSettings | None = None, *, start_workers: bool = 
 
     @app.get("/AGENT_PROTOCOL.md", response_class=PlainTextResponse)
     async def serve_root_protocol(request: Request) -> str:
-        c: ServiceContainer = request.app.state.container
+        pool: RuntimePool = request.app.state.pool
+        use_demo = (
+            request.headers.get("x-labops-env", "").lower() == "demo"
+            or request.query_params.get("env", "").lower() == "demo"
+        )
+        c = await pool.get_or_start_demo() if use_demo else await pool.get_prod()
         proto = c.workspace.root / "AGENT_PROTOCOL.md"
         if not proto.is_file():
             raise LabOpsError(404, "找不到 AGENT_PROTOCOL.md。")
         return proto.read_text(encoding="utf-8")
 
-    # 托管前端构建静态资源（若 frontend 已构建则优先使用，否则回退 prototype/ 以便开发期随时可打开）
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str) -> FileResponse:
         static_root = cfg.static_dir

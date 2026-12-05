@@ -18,6 +18,8 @@ defineProps<{
 const emit = defineEmits<{
   navigate: [hash: string];
   openAddServer: [];
+  openEditServer: [server: ServerItem];
+  openDeleteServer: [server: ServerItem];
   openProbeInterval: [];
 }>();
 
@@ -299,7 +301,7 @@ defineExpose({ selectHost });
         </div>
       </section>
 
-      <section class="host-detail" :aria-label="`${selectedHost.id} 资源详情`">
+      <section data-tour="server-detail" class="host-detail" :aria-label="`${selectedHost.id} 资源详情`">
         <div class="section-heading host-heading">
           <div>
             <h2 class="mono">{{ selectedHost.id }}</h2>
@@ -353,6 +355,21 @@ defineExpose({ selectHost });
               <dd>
                 NUMA CPU &lt; {{ selectedHost.cpuThreshold }}% · GPU 利用率 &lt;
                 {{ selectedHost.gpuThreshold }}%
+                <button type="button" class="text-button" @click="emit('openEditServer', selectedHost)">
+                  设置
+                </button>
+              </dd>
+            </div>
+            <div>
+              <dt>管理操作</dt>
+              <dd>
+                <button
+                  type="button"
+                  class="text-button danger-text"
+                  @click="emit('openDeleteServer', selectedHost)"
+                >
+                  移除服务器
+                </button>
               </dd>
             </div>
           </dl>
@@ -570,6 +587,15 @@ defineExpose({ selectHost });
         </div>
       </section>
     </div>
+    <div v-else class="panel empty">
+      <LabIcon name="server" />
+      <h2>尚未登记实验服务器</h2>
+      <p>添加本机 <code>~/.ssh/config</code> 中的 Linux 主机别名后，平台将通过无状态 SSH 自动探测 NUMA、GPU 与磁盘拓扑。</p>
+      <TButton theme="primary" @click="emit('openAddServer')">
+        <template #icon><LabIcon name="plus" /></template>
+        新增服务器
+      </TButton>
+    </div>
   </template>
 
   <section v-else class="cross-bench" aria-labelledby="cross-title">
@@ -610,7 +636,7 @@ defineExpose({ selectHost });
     </div>
 
     <div v-if="crossIds.length >= 2" class="cross-grid">
-      <section class="panel cross-matrix">
+      <section data-tour="cross-matrix" class="panel cross-matrix">
         <div class="resource-heading">
           <h3>{{ crossKind === 'gpu' ? 'GPU 通信带宽' : '远端内存读 / 写带宽' }}</h3>
           <span>GB/s</span>

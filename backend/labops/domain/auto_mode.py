@@ -350,7 +350,9 @@ class AutoModeManager:
         await self.trip_to_review_mode(reason, event_type=event_type)
 
     async def simulate_auto_scenario(self, scenario: str = "normal") -> dict[str, Any]:
-        """支持界面内验证自主探索模式：有效任务自动冻结入队、单任务超时熔断、请求白名单外资源熔断。"""
+        """支持演示沙箱内验证自主探索模式：有效任务自动冻结入队、单任务超时熔断、请求白名单外资源熔断。"""
+        if not self.settings.is_demo:
+            raise LabOpsError(403, "正式工作区不支持模拟接收任务，该演练仅在演示沙箱模式下可用。")
         mode = await self.get_mode_state()
         if not mode["active"]:
             raise LabOpsError(409, "当前未开启自主探索模式。")

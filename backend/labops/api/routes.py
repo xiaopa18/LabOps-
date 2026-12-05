@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 
 from ..domain.schemas import (
     ActiveWorkspaceRequest,
+    AlgorithmCreateRequest,
     ArchiveVersionRequest,
     DatasetUpsertRequest,
     ModeDisableRequest,
@@ -17,7 +18,9 @@ from ..domain.schemas import (
     ProbeIntervalRequest,
     ProgramConfigRequest,
     RejectDraftRequest,
+    ReportUpsertRequest,
     ServerCreateRequest,
+    ServerUpdateRequest,
     SimulateAutoRequest,
     TaskSubmitRequest,
     WorkspaceUpsertRequest,
@@ -36,13 +39,44 @@ from ..errors import LabOpsError
 router = APIRouter(prefix="/api")
 
 
-def _services(request: Request) -> Any:
-    return request.app.state.container
+async def _services(request: Request) -> Any:
+    pool = request.app.state.pool
+    env_flag = (
+        request.headers.get("x-labops-env", "").lower() == "demo"
+        or request.query_params.get("env", "").lower() == "demo"
+    )
+    return await pool.get_or_start_demo() if env_flag else await pool.get_prod()
+
+
+async def _build_bootstrap_payload(c: Any) -> dict[str, Any]:
+    ws_info, algos, datasets, srv_state, inbox, runs, reports, mode = await asyncio.gather(
+        c.catalog.list_workspaces_and_tags(),
+        c.catalog.list_algorithms(),
+        c.catalog.list_datasets(),
+        c.servers.list_servers_state(),
+        c.workspace.get_inbox_items(),
+        c.scheduler.list_runs(),
+        c.catalog.list_reports(),
+        c.auto_mode.get_mode_state(),
+    )
+    return {
+        "isDemo": bool(c.settings.is_demo),
+        "workspaceLabel": "demo_workspace/" if c.settings.is_demo else "exp_workspace/",
+        **ws_info,
+        "algorithms": algos,
+        "datasets": datasets,
+        **srv_state,
+        "inbox": inbox,
+        "runs": runs,
+        "reports": reports,
+        "mode": mode,
+        "scannedAt": c.workspace.last_scanned_at,
+    }
 
 
 @router.get("/events")
 async def sse_events(request: Request) -> StreamingResponse:
-    c = _services(request)
+    c = await _services(request)
     return StreamingResponse(
         c.events.subscribe(),
         media_type="text/event-stream",
@@ -56,28 +90,25 @@ async def sse_events(request: Request) -> StreamingResponse:
 
 @router.get("/bootstrap")
 async def get_bootstrap(request: Request) -> dict[str, Any]:
-    c = _services(request)
-    ws_info, algos, datasets, srv_state, inbox, runs, reports, mode = await asyncio.gather(
-        c.catalog.list_workspaces_and_tags(),
-        c.catalog.list_algorithms(),
-        c.catalog.list_datasets(),
-        c.servers.list_servers_state(),
-        c.workspace.get_inbox_items(),
-        c.scheduler.list_runs(),
-        c.catalog.list_reports(),
-        c.auto_mode.get_mode_state(),
-    )
-    return {
-        **ws_info,
-        "algorithms": algos,
-        "datasets": datasets,
-        **srv_state,
-        "inbox": inbox,
-        "runs": runs,
-        "reports": reports,
-        "mode": mode,
-        "scannedAt": c.workspace.last_scanned_at,
-    }
+    c = await _services(request)
+    return await _build_bootstrap_payload(c)
+
+
+# ==================== 独立演示沙箱控制接口 ====================
+
+
+@router.post("/demo/enter")
+async def enter_demo_sandbox(request: Request) -> dict[str, Any]:
+    pool = request.app.state.pool
+    demo_c = await pool.get_or_start_demo()
+    return await _build_bootstrap_payload(demo_c)
+
+
+@router.post("/demo/reset")
+async def reset_demo_sandbox(request: Request) -> dict[str, Any]:
+    pool = request.app.state.pool
+    demo_c = await pool.reset_demo()
+    return await _build_bootstrap_payload(demo_c)
 
 
 # ==================== 原型兼容工作区接口 ====================
@@ -85,13 +116,13 @@ async def get_bootstrap(request: Request) -> dict[str, Any]:
 
 @router.get("/workspace")
 async def get_workspace_compat(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return await c.workspace.get_workspace_snapshot()
 
 
 @router.post("/workspace/refresh")
 async def refresh_workspace_compat(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return await c.workspace.scan_and_reconcile()
 
 
@@ -102,7 +133,7 @@ async def preview_draft_compat(
     folder: str = Query(...),
     revision: str | None = Query(None),
 ) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     if not is_safe_leaf(algo) or not is_safe_leaf(folder):
         raise LabOpsError(404, "草稿目录已移走，请刷新收件箱。")
     target = safe_workspace_path(c.workspace.root, "algos", algo, "drafts", folder)
@@ -117,7 +148,7 @@ async def preview_version_compat(
     algo: str = Query(...),
     version: str = Query(...),
 ) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     if not is_safe_leaf(algo) or not is_valid_version_id(version):
         raise LabOpsError(404, "找不到此版本的本地目录。")
     target = safe_workspace_path(c.workspace.root, "algos", algo, "versions", version)
@@ -128,14 +159,14 @@ async def preview_version_compat(
 
 @router.post("/workspace/archive")
 async def archive_version_compat(request: Request, body: ArchiveVersionRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     result = await c.workspace.archive_version(
         algo_id=body.algo,
         folder=body.folder,
         parent_id=body.parent,
         version_id=body.version,
         expected_draft_rev=body.revision,
-        expected_parent_rev=body.parentRevision,
+        expected_parent_rev=body.parentRevision or None,
         message=body.message,
         is_auto=False,
     )
@@ -145,7 +176,7 @@ async def archive_version_compat(request: Request, body: ArchiveVersionRequest) 
 
 @router.get("/workspace/output")
 async def read_output_compat(request: Request, path: str = Query(...)) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return await asyncio.to_thread(read_run_output_dir, c.workspace.root, path)
 
 
@@ -154,7 +185,7 @@ async def read_output_compat(request: Request, path: str = Query(...)) -> dict[s
 
 @router.get("/inbox")
 async def list_inbox(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return {
         "items": await c.workspace.get_inbox_items(),
         "scannedAt": c.workspace.last_scanned_at,
@@ -163,7 +194,7 @@ async def list_inbox(request: Request) -> dict[str, Any]:
 
 @router.post("/inbox/refresh")
 async def refresh_inbox(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     await c.workspace.scan_and_reconcile()
     return {
         "items": await c.workspace.get_inbox_items(),
@@ -176,7 +207,7 @@ async def refresh_inbox(request: Request) -> dict[str, Any]:
 
 @router.post("/inbox/reject")
 async def reject_inbox_item(request: Request, body: RejectDraftRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     await c.workspace.reject_draft(body.id, body.revision)
     return {"items": await c.workspace.get_inbox_items()}
 
@@ -186,20 +217,26 @@ async def get_draft_diff(
     request: Request,
     algo: str = Query(...),
     folder: str = Query(...),
-    parent: str = Query(...),
+    parent: str = Query(""),
 ) -> dict[str, Any]:
-    c = _services(request)
-    if not is_safe_leaf(algo) or not is_safe_leaf(folder) or not is_valid_version_id(parent):
+    c = await _services(request)
+    if not is_safe_leaf(algo) or not is_safe_leaf(folder):
         raise LabOpsError(400, "参数格式无效。")
     draft_dir = safe_workspace_path(c.workspace.root, "algos", algo, "drafts", folder)
-    parent_dir = safe_workspace_path(c.workspace.root, "algos", algo, "versions", parent)
     if not draft_dir.is_dir():
         raise LabOpsError(404, "草稿目录已移走，请刷新收件箱。")
-    if not parent_dir.is_dir():
-        raise LabOpsError(404, "找不到此前驱版本的本地目录。")
+
+    clean_parent = parent.strip()
+    parent_dir = None
+    if clean_parent:
+        if not is_valid_version_id(clean_parent):
+            raise LabOpsError(400, "前驱版本号格式无效。")
+        parent_dir = safe_workspace_path(c.workspace.root, "algos", algo, "versions", clean_parent)
+        if not parent_dir.is_dir():
+            raise LabOpsError(404, "找不到此前驱版本的本地目录。")
 
     def _compute() -> dict[str, Any]:
-        parent_snap = read_snapshot(parent_dir)
+        parent_snap = read_snapshot(parent_dir) if parent_dir else {"snapshot": {}, "revision": "EMPTY"}
         draft_snap = read_snapshot(draft_dir)
         diff = diff_snapshots(parent_snap["snapshot"], draft_snap["snapshot"])
         return {
@@ -218,7 +255,7 @@ async def get_versions_diff(
     head: str = Query(...),
     base: str = Query(""),
 ) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     if not is_safe_leaf(algo) or not is_valid_version_id(head):
         raise LabOpsError(400, "目标版本无效。")
     head_dir = safe_workspace_path(c.workspace.root, "algos", algo, "versions", head)
@@ -246,27 +283,33 @@ async def get_versions_diff(
 
 @router.get("/workspaces")
 async def list_workspaces(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return await c.catalog.list_workspaces_and_tags()
 
 
 @router.post("/workspaces")
 async def create_workspace(request: Request, body: WorkspaceUpsertRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     item = await c.catalog.upsert_workspace(body.name, body.tags)
     return {"item": item, **(await c.catalog.list_workspaces_and_tags())}
 
 
 @router.put("/workspaces/{ws_id}")
 async def update_workspace(request: Request, ws_id: str, body: WorkspaceUpsertRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     item = await c.catalog.upsert_workspace(body.name, body.tags, ws_id=ws_id)
     return {"item": item, **(await c.catalog.list_workspaces_and_tags())}
 
 
+@router.delete("/workspaces/{ws_id}")
+async def delete_workspace(request: Request, ws_id: str) -> dict[str, Any]:
+    c = await _services(request)
+    return await c.catalog.delete_workspace(ws_id)
+
+
 @router.post("/workspaces/active")
 async def set_active_workspace(request: Request, body: ActiveWorkspaceRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     active = await c.catalog.set_active_workspace(body.workspace_id)
     return {"activeGroup": active}
 
@@ -276,27 +319,49 @@ async def set_active_workspace(request: Request, body: ActiveWorkspaceRequest) -
 
 @router.get("/servers")
 async def list_servers(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return await c.servers.list_servers_state()
 
 
 @router.post("/servers")
 async def add_server(request: Request, body: ServerCreateRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     server = await c.servers.add_server(body.alias, body.title)
     return {"server": server, **(await c.servers.list_servers_state())}
 
 
 @router.put("/servers/probe-interval")
 async def update_probe_interval(request: Request, body: ProbeIntervalRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     interval = await c.servers.set_probe_interval(body.interval)
     return {"probeInterval": interval}
 
 
+@router.put("/servers/{alias}")
+async def update_server_endpoint(request: Request, alias: str, body: ServerUpdateRequest) -> dict[str, Any]:
+    c = await _services(request)
+    server = await c.servers.update_server(
+        alias,
+        title=body.title,
+        cpu_threshold=body.cpuThreshold,
+        gpu_threshold=body.gpuThreshold,
+    )
+    return {"server": server, **(await c.servers.list_servers_state())}
+
+
+@router.delete("/servers/{alias}")
+async def delete_server_endpoint(request: Request, alias: str) -> dict[str, Any]:
+    c = await _services(request)
+    await c.servers.delete_server(alias)
+    return {
+        "datasets": await c.catalog.list_datasets(),
+        **(await c.servers.list_servers_state()),
+    }
+
+
 @router.post("/servers/probe")
 async def probe_all_servers(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     state = await c.servers.probe_all_servers()
     c.scheduler.wake()
     return state
@@ -304,7 +369,7 @@ async def probe_all_servers(request: Request) -> dict[str, Any]:
 
 @router.post("/servers/{alias}/probe")
 async def probe_single_server(request: Request, alias: str) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     server = await c.servers.probe_server(alias)
     c.scheduler.wake()
     return {"server": server, **(await c.servers.list_servers_state())}
@@ -312,13 +377,13 @@ async def probe_single_server(request: Request, alias: str) -> dict[str, Any]:
 
 @router.post("/servers/{alias}/benchmarks/single")
 async def benchmark_server_devices(request: Request, alias: str) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return await c.servers.run_single_benchmarks(alias)
 
 
 @router.post("/servers/{alias}/benchmarks/pair")
 async def benchmark_server_pairs(request: Request, alias: str, body: PairBenchmarkRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return await c.servers.run_pair_benchmarks(
         alias,
         body.kind,
@@ -333,15 +398,38 @@ async def benchmark_server_pairs(request: Request, alias: str, body: PairBenchma
 
 @router.get("/algorithms")
 async def list_algorithms(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return {"algorithms": await c.catalog.list_algorithms()}
+
+
+@router.post("/algorithms")
+async def create_algorithm_endpoint(request: Request, body: AlgorithmCreateRequest) -> dict[str, Any]:
+    c = await _services(request)
+    algo = await c.catalog.create_algorithm(
+        algo_id=body.id,
+        name=body.name,
+        description=body.description,
+        lang=body.lang,
+        tags=body.tags,
+        build=body.build,
+        launch=body.launch,
+        create_starter_draft=body.createStarterDraft,
+    )
+    return {
+        "algorithm": algo,
+        "algorithms": await c.catalog.list_algorithms(),
+        "inbox": await c.workspace.get_inbox_items(),
+        **(await c.catalog.list_workspaces_and_tags()),
+    }
 
 
 @router.put("/algorithms/{algo_id}/program")
 async def update_algorithm_program(request: Request, algo_id: str, body: ProgramConfigRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     algo = await c.catalog.update_program_config(
         algo_id,
+        name=body.name,
+        description=body.description,
         lang=body.lang,
         tags=body.tags,
         build=body.build,
@@ -350,15 +438,26 @@ async def update_algorithm_program(request: Request, algo_id: str, body: Program
     return {"algorithm": algo, **(await c.catalog.list_workspaces_and_tags())}
 
 
+@router.delete("/algorithms/{algo_id}")
+async def delete_algorithm_endpoint(request: Request, algo_id: str) -> dict[str, Any]:
+    c = await _services(request)
+    await c.catalog.delete_algorithm(algo_id)
+    return {
+        "algorithms": await c.catalog.list_algorithms(),
+        "inbox": await c.workspace.get_inbox_items(),
+        **(await c.catalog.list_workspaces_and_tags()),
+    }
+
+
 @router.get("/datasets")
 async def list_datasets(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return {"datasets": await c.catalog.list_datasets()}
 
 
 @router.post("/datasets")
 async def create_dataset(request: Request, body: DatasetUpsertRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     ds = await c.catalog.upsert_dataset(
         name=body.name,
         data_type=body.type,
@@ -374,7 +473,7 @@ async def create_dataset(request: Request, body: DatasetUpsertRequest) -> dict[s
 
 @router.put("/datasets/{ds_id}")
 async def update_dataset(request: Request, ds_id: str, body: DatasetUpsertRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     ds = await c.catalog.upsert_dataset(
         name=body.name,
         data_type=body.type,
@@ -389,19 +488,36 @@ async def update_dataset(request: Request, ds_id: str, body: DatasetUpsertReques
     return {"dataset": ds, "datasets": await c.catalog.list_datasets(), **(await c.catalog.list_workspaces_and_tags())}
 
 
+@router.delete("/datasets/{ds_id}")
+async def delete_dataset_endpoint(request: Request, ds_id: str) -> dict[str, Any]:
+    c = await _services(request)
+    await c.catalog.delete_dataset(ds_id)
+    return {
+        "datasets": await c.catalog.list_datasets(),
+        **(await c.catalog.list_workspaces_and_tags()),
+    }
+
+
 # ==================== 实验运行与队列调度 ====================
 
 
 @router.get("/runs")
 async def list_runs(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return {"runs": await c.scheduler.list_runs()}
 
 
 @router.get("/runs/{run_id}")
 async def get_run_detail(request: Request, run_id: str) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return {"run": await c.scheduler.get_run_serialized(run_id)}
+
+
+@router.delete("/runs/{run_id}")
+async def delete_run_endpoint(request: Request, run_id: str) -> dict[str, Any]:
+    c = await _services(request)
+    await c.scheduler.delete_run(run_id)
+    return {"runs": await c.scheduler.list_runs()}
 
 
 @router.get("/runs/{run_id}/csv")
@@ -411,7 +527,7 @@ async def get_run_csv_page(
     page: int = Query(1, ge=1),
     page_size: int = Query(25, ge=1, le=200),
 ) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     run = await c.scheduler.get_run_serialized(run_id)
     csv_path = safe_workspace_path(c.workspace.root, "runs", run_id, "output", "result.csv")
     if not csv_path.is_file():
@@ -443,14 +559,14 @@ async def get_run_csv_page(
 
 @router.post("/runs/validate")
 async def validate_task_payload(request: Request, body: TaskSubmitRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     jobs = await c.scheduler.validate_payload(body.payload)
     return {"valid": True, "count": len(jobs), "message": f"校验通过，可以提交 {len(jobs)} 个任务。"}
 
 
 @router.post("/runs")
 async def submit_task_payload(request: Request, body: TaskSubmitRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     jobs = await c.scheduler.validate_payload(body.payload)
     created = await c.scheduler.enqueue_jobs(jobs, draft_id=body.draft_id)
     return {
@@ -462,7 +578,7 @@ async def submit_task_payload(request: Request, body: TaskSubmitRequest) -> dict
 
 @router.post("/runs/{run_id}/cancel")
 async def cancel_run_endpoint(request: Request, run_id: str) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     cancelled = await c.scheduler.cancel_run(run_id)
     return {
         "run": cancelled,
@@ -473,14 +589,14 @@ async def cancel_run_endpoint(request: Request, run_id: str) -> dict[str, Any]:
 
 @router.post("/runs/{run_id}/refresh-output")
 async def refresh_run_output_endpoint(request: Request, run_id: str) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     run = await c.scheduler.refresh_run_output_from_disk(run_id)
     return {"run": run}
 
 
 @router.post("/runs/advance")
 async def advance_queue_endpoint(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     summary = await c.scheduler.advance_simulation_step()
     return {
         **summary,
@@ -495,13 +611,13 @@ async def advance_queue_endpoint(request: Request) -> dict[str, Any]:
 
 @router.get("/mode")
 async def get_mode_endpoint(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return await c.auto_mode.get_mode_state()
 
 
 @router.post("/mode/enable")
 async def enable_mode_endpoint(request: Request, body: ModeEnableRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return await c.auto_mode.enable_auto_mode(
         limit=body.limit,
         timeout=body.timeout,
@@ -513,19 +629,19 @@ async def enable_mode_endpoint(request: Request, body: ModeEnableRequest) -> dic
 
 @router.post("/mode/disable")
 async def disable_mode_endpoint(request: Request, body: ModeDisableRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return await c.auto_mode.trip_to_review_mode(body.reason, event_type="MANUAL_OFF")
 
 
 @router.post("/mode/clear-notice")
-async def clear_mode_notice_endpoint(request: Request) -> dict[str, Any]:
-    c = _services(request)
+async def clear_mode_notice_endpoint(request: Request, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    c = await _services(request)
     return await c.auto_mode.clear_notice()
 
 
 @router.post("/mode/simulate")
 async def simulate_auto_endpoint(request: Request, body: SimulateAutoRequest) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     res = await c.auto_mode.simulate_auto_scenario(body.scenario)
     return {
         **res,
@@ -536,7 +652,7 @@ async def simulate_auto_endpoint(request: Request, body: SimulateAutoRequest) ->
 
 @router.get("/mode/logs")
 async def list_mode_audit_logs(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     logs = await c.db.fetch_all("SELECT * FROM mode_audit_logs ORDER BY id DESC LIMIT 50")
     return {"logs": logs}
 
@@ -546,13 +662,40 @@ async def list_mode_audit_logs(request: Request) -> dict[str, Any]:
 
 @router.get("/reports")
 async def list_reports_endpoint(request: Request) -> dict[str, Any]:
-    c = _services(request)
+    c = await _services(request)
     return {"reports": await c.catalog.list_reports()}
+
+
+@router.post("/reports")
+async def upsert_report_endpoint(request: Request, body: ReportUpsertRequest) -> dict[str, Any]:
+    c = await _services(request)
+    rep = await c.catalog.upsert_report(
+        filename=body.filename,
+        name=body.name,
+        tags=body.tags,
+        runs=body.runs,
+        body=body.body,
+    )
+    return {
+        "report": rep,
+        "reports": await c.catalog.list_reports(),
+        **(await c.catalog.list_workspaces_and_tags()),
+    }
+
+
+@router.delete("/reports")
+async def delete_report_endpoint(request: Request, path: str = Query(...)) -> dict[str, Any]:
+    c = await _services(request)
+    await c.catalog.delete_report(path)
+    return {
+        "reports": await c.catalog.list_reports(),
+        **(await c.catalog.list_workspaces_and_tags()),
+    }
 
 
 @router.get("/reports-assets/{rel_path:path}")
 async def get_report_asset(request: Request, rel_path: str) -> FileResponse:
-    c = _services(request)
+    c = await _services(request)
     posix_rel = PurePosixPath(rel_path)
     if posix_rel.is_absolute() or ".." in posix_rel.parts:
         raise LabOpsError(403, "非法静态资源路径。")
@@ -564,7 +707,7 @@ async def get_report_asset(request: Request, rel_path: str) -> FileResponse:
 
 @router.get("/protocol", response_class=PlainTextResponse)
 async def get_agent_protocol_md(request: Request) -> str:
-    c = _services(request)
+    c = await _services(request)
     p = safe_workspace_path(c.workspace.root, "AGENT_PROTOCOL.md")
     if not p.is_file():
         raise LabOpsError(404, "AGENT_PROTOCOL.md 不存在。")

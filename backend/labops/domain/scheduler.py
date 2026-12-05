@@ -11,12 +11,12 @@ from ..config import LabOpsSettings
 from ..db.connection import Database
 from ..errors import LabOpsError
 from ..events import EventBus
-from ..seed_data import build_seed_csv
+from ..demo.seed_data import build_seed_csv
 from .reconciler import WorkspaceManager
 from .schemas import AUTO_OPTIONAL_JOB_KEYS, REQUIRED_JOB_KEYS, parse_job_resources
 from .server_manager import ServerManager
 from .ssh_transport import SSHTransport, list_ssh_config_hosts
-from .workspace_fs import read_run_output_dir, safe_workspace_path, sha256_text, write_text_lf
+from .workspace_fs import read_run_output_dir, safe_rmtree, safe_workspace_path, sha256_text, write_text_lf
 
 
 def format_elapsed(seconds: float | None) -> str:
@@ -446,8 +446,7 @@ class RunScheduler:
                 srv_row = await self.db.fetch_one("SELECT * FROM servers WHERE alias = ?", (srv_alias,))
                 if srv_row is None or not srv_row["online"]:
                     continue
-                if srv_row["is_mock"] and srv_alias not in configured_hosts:
-                    # 内置离线演示主机由「推进模拟调度」驱动，方便本地演示确定性控制
+                if self.settings.is_demo and srv_row["is_mock"] and srv_alias not in configured_hosts:
                     continue
 
                 # 启动前刷新一次真实主机负载快照
@@ -662,7 +661,7 @@ class RunScheduler:
         for row in active_rows:
             srv_alias = row["executed_server"] or row["target_server"]
             srv_db = await self.db.fetch_one("SELECT is_mock FROM servers WHERE alias = ?", (srv_alias,))
-            if srv_db and srv_db["is_mock"] and srv_alias not in configured_hosts:
+            if self.settings.is_demo and srv_db and srv_db["is_mock"] and srv_alias not in configured_hosts:
                 continue
             remote_dir = row["remote_run_dir"]
             tmux_session = row["tmux_session"]
@@ -872,14 +871,26 @@ class RunScheduler:
         if row["state"] == "运行中" and row["tmux_session"]:
             srv_alias = row["executed_server"] or row["target_server"]
             srv_db = await self.db.fetch_one("SELECT is_mock FROM servers WHERE alias = ?", (srv_alias,))
-            if not (srv_db and srv_db["is_mock"] and srv_alias not in configured_hosts):
+            if not (self.settings.is_demo and srv_db and srv_db["is_mock"] and srv_alias not in configured_hosts):
                 await self._kill_remote_tmux(srv_alias, row["tmux_session"])
 
-        # 若是内置演示任务 RUN-108 释放后恢复 gpu-a100-01 指标
-        if run_id == "RUN-108":
+        if self.settings.is_demo and run_id == "RUN-108":
             await self._release_demo_run108_load()
 
         return await self._finalize_run(run_id, state="已取消", exit_code=None, override_elapsed_sec=None)
+
+    async def delete_run(self, run_id: str) -> None:
+        row = await self.db.fetch_one("SELECT * FROM runs WHERE id = ?", (run_id,))
+        if row is None:
+            raise LabOpsError(404, f"找不到运行记录 {run_id}。")
+        if row["state"] in ("排队中", "运行中"):
+            raise LabOpsError(409, "排队中或运行中的任务请先取消后再删除记录。")
+        run_dir = safe_workspace_path(self.workspace.root, "runs", run_id)
+        if run_dir.exists():
+            await asyncio.to_thread(safe_rmtree, run_dir)
+        async with self.db.transaction() as conn:
+            await conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+        self.events.publish("run.updated", {"deleted": run_id})
 
     async def _release_demo_run108_load(self) -> None:
         srv_row = await self.db.fetch_one("SELECT * FROM servers WHERE alias = 'gpu-a100-01'")
@@ -898,7 +909,9 @@ class RunScheduler:
                 )
 
     async def advance_simulation_step(self) -> dict[str, Any]:
-        """推进模拟调度（供离线/演示主机一键完结当前运行并检查各目标主机队首启动任务，同时触发真实队列检查）。"""
+        """推进模拟调度（仅在独立演示沙箱模式下可用）。"""
+        if not self.settings.is_demo:
+            raise LabOpsError(403, "正式工作区不支持模拟调度，请切换至演示沙箱体验。")
         configured_hosts = list_ssh_config_hosts()
         running_rows = await self.db.fetch_all("SELECT * FROM runs WHERE state = '运行中' ORDER BY seq ASC")
         archived_count = 0

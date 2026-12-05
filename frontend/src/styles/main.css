@@ -562,6 +562,53 @@ select:not(.group-filter select) { appearance: none; background-image: url("data
 .v-enter-active, .v-leave-active { transition: opacity 160ms ease, transform 160ms ease; }
 .v-enter-from, .v-leave-to { opacity: 0; transform: translateY(4px); }
 
+/* Demo Sandbox Banner & Tour Trigger */
+.tour-trigger-btn { display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 0 10px; border-radius: var(--radius); background: var(--selection); color: var(--accent-deep); font-size: .8125rem; font-weight: var(--weight-label); white-space: nowrap; }
+.tour-trigger-btn:hover { background: var(--selection-hover); }
+.tour-trigger-btn.is-demo-active { background: #f6eee0; color: var(--warning); }
+:root[data-theme='dark'] .tour-trigger-btn.is-demo-active { background: #332613; }
+.workspace.workspace-demo { background: #f6eee0; }
+:root[data-theme='dark'] .workspace.workspace-demo { background: #332613; }
+.workspace.workspace-demo .workspace-icon, .workspace.workspace-demo strong { color: var(--warning); }
+
+.demo-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; margin-bottom: 14px; padding: 9px 12px; border-radius: 6px; background: #f6eee0; color: var(--warning); font-size: .8125rem; }
+:root[data-theme='dark'] .demo-banner { background: #2c2112; }
+.demo-banner-info { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.demo-banner-info strong { font-weight: var(--weight-label); }
+.demo-banner-info code { padding: 1px 5px; border-radius: 4px; background: var(--canvas); color: var(--ink); font-size: .75rem; }
+
+.scenario-list { display: grid; gap: 8px; margin: 6px 0; }
+.scenario-card { display: grid; gap: 5px; width: 100%; padding: 11px 12px; border-radius: 6px; background: var(--surface); color: var(--ink); text-align: left; }
+.scenario-card:hover { background: var(--selection); }
+.scenario-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.scenario-card-head strong { font-size: .9375rem; font-weight: var(--weight-heading); color: var(--accent-deep); }
+.scenario-card p { color: var(--muted); font-size: .8125rem; line-height: 1.5; }
+
+/* Spotlight Product Tour Overlay & Card */
+.tour-root { position: fixed; inset: 0; z-index: 30; pointer-events: none; }
+.tour-backdrop-svg { position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none; }
+.tour-dim-fill { fill: rgba(20, 24, 22, 0.54); }
+:root[data-theme='dark'] .tour-dim-fill { fill: rgba(4, 6, 5, 0.72); }
+.tour-scrim-shield { position: fixed; inset: 0; pointer-events: auto; }
+.tour-guard { position: fixed; pointer-events: auto; background: transparent; }
+.tour-focus-ring { position: fixed; pointer-events: none; box-shadow: 0 0 0 1.5px var(--accent), 0 0 0 5px rgba(0, 82, 217, 0.22); }
+:root[data-theme='dark'] .tour-focus-ring { box-shadow: 0 0 0 1.5px var(--accent), 0 0 0 5px rgba(71, 134, 255, 0.28); }
+
+.tour-card { position: fixed; z-index: 32; pointer-events: auto; display: grid; gap: 9px; padding: 13px 15px 14px; border-radius: 8px; background: var(--canvas); color: var(--ink); box-shadow: 0 16px 48px rgba(18, 25, 21, 0.28); transition: top 220ms cubic-bezier(.215,.61,.355,1), left 220ms cubic-bezier(.215,.61,.355,1), bottom 220ms cubic-bezier(.215,.61,.355,1); }
+.tour-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.tour-meta-row { display: flex; align-items: center; gap: 8px; }
+.tour-badge { display: inline-block; padding: 2px 6px; border-radius: 4px; background: var(--selection); color: var(--accent-deep); font-size: .75rem; font-weight: var(--weight-label); }
+.tour-counter { color: var(--subtle); font-size: .75rem; font-variant-numeric: tabular-nums; }
+.tour-close { width: 28px; height: 28px; }
+.tour-title { font-size: 1.02rem; font-weight: var(--weight-heading); line-height: 1.35; color: var(--ink); }
+.tour-desc { color: var(--muted); font-size: .85rem; line-height: 1.58; text-wrap: pretty; }
+.tour-dots { display: flex; align-items: center; gap: 5px; padding-top: 2px; }
+.tour-dot { width: 16px; height: 5px; padding: 0; border-radius: 3px; background: var(--control); transition: width 180ms ease, background-color 180ms ease; }
+.tour-dot.dot-done { background: #89aee8; }
+.tour-dot.dot-active { width: 28px; background: var(--accent); }
+.tour-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 3px; }
+.tour-skip { color: var(--subtle); font-size: .8125rem; }
+
 @media (max-width: 1120px) {
   :root { --side-width: 186px; }
   .topbar, .content { padding-inline: 18px; }
