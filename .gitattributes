@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.j2 text eol=lf
+*.cu text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
