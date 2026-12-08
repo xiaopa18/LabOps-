@@ -18,6 +18,10 @@
 
 **LabOps** is a local-first, zero-remote-daemon experiment management platform engineered for **AI and database systems researchers**. It treats a clean local directory (`exp_workspace/`) as a deterministic file-protocol interface for external AI coding agents and researchers, maintains lineage DAGs and topology state in **SQLite (WAL)**, dispatches remote Linux GPU/NUMA workloads over **stateless system OpenSSH + `tmux` + `numactl` + `CUDA_VISIBLE_DEVICES`**, and delivers a compact IDE-grade **Vue 3 + TypeScript + TDesign** web console with instant **English / 简体中文** switching.
 
+<p align="center">
+  <img src="./docs/assets/screenshot-en.png" alt="LabOps Web Console — Live NUMA, GPU & Drive Topology" width="100%" />
+</p>
+
 ---
 
 ## Key Features
@@ -43,37 +47,11 @@
 
 ## Architecture Overview
 
-```mermaid
-flowchart TB
-    subgraph Local["Local Controller (Windows / macOS / Linux)"]
-        UI["Web Console (Vue 3 + TypeScript + TDesign · EN / 中文)"]
-        API["FastAPI Async Core (127.0.0.1 Same-Origin Guard)"]
-        DB[("SQLite (WAL State & Lineage Index)")]
-        WS["exp_workspace/ (AI Agent File Protocol)"]
-        DEMO["demo_workspace/ (Isolated Sandbox · Real SSH Blocked)"]
-        SSH["Stateless SSH Transport (System OpenSSH + Streaming Tar)"]
-    end
+<p align="center">
+  <img src="./docs/assets/architecture.drawio.png" alt="LabOps System Architecture" width="100%" />
+</p>
 
-    subgraph ExternalAI["External AI Agents & Researchers"]
-        Agent["AI Coding Agent (Drafts / Tasks / Reports)"]
-    end
-
-    subgraph Remote["Remote Linux Compute Servers"]
-        Cache["~/.cache/labops/ (C++ Build Cache & Micro-Benchmarks)"]
-        Tmux["Namespaced tmux + numactl + CUDA_VISIBLE_DEVICES"]
-        Data["Dataset Mounts (/data/... or /mnt/...)"]
-    end
-
-    UI <-->|"REST API + SSE Event Stream"| API
-    API <-->|"aiosqlite Transactions"| DB
-    API <-->|"watchfiles + Atomic Read-Only Archive"| WS
-    API -.->|"X-LabOps-Env: demo"| DEMO
-    Agent <-->|"AGENT_PROTOCOL(.en).md"| WS
-    API -->|"Single-Shot Pipelined SSH"| SSH
-    SSH <-->|"~/.ssh/config"| Cache
-    SSH <-->|"Probe / Launch / Verified Stop / Stream Pull"| Tmux
-    Tmux -->|"Resolved Server Path"| Data
-```
+> Editable draw.io source: [`docs/assets/architecture.drawio`](./docs/assets/architecture.drawio) (also embedded directly inside `architecture.drawio.png`).
 
 ---
 
@@ -108,7 +86,7 @@ LabOps/
 │   │   └── views/               # 7 primary workbench views + 5 standalone detail views
 │   └── vite.config.ts           # Builds production bundle into backend/labops/static/
 ├── scripts/                     # One-command build & launch scripts (start.ps1 / start.sh)
-├── docs/                        # Bilingual specifications & technical design documents
+├── docs/                        # Bilingual specifications, technical design & draw.io assets
 ├── exp_workspace/               # Clean production workspace (created on first run, git-ignored)
 └── demo_workspace/              # Isolated demo sandbox (created on demand, git-ignored)
 ```

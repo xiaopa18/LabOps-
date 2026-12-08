@@ -18,6 +18,10 @@
 
 **LabOps** 是一个面向 **AI 与数据库系统科研实验** 的本地单机实验全流程管理平台。平台以本地文件系统（`exp_workspace/`）作为面向外部 AI Agent 与研究者的统一数据协议层，以 **SQLite (WAL)** 维护版本演化 DAG、资源拓扑与队列状态机，通过 **无状态系统 OpenSSH + `tmux` + `numactl` + `CUDA_VISIBLE_DEVICES`** 调度远端 Linux GPU/NUMA 实验服务器，并提供基于 **Vue 3 + TypeScript + TDesign** 的紧凑 IDE 风格 Web 控制台（支持 **中 / EN 双语实时无缝切换** 与浅色/暗色主题）。
 
+<p align="center">
+  <img src="./docs/assets/screenshot-zh-CN.png" alt="LabOps Web 控制台 — 实时 NUMA、GPU 与磁盘硬件拓扑视图" width="100%" />
+</p>
+
 ---
 
 ## 核心特性
@@ -40,6 +44,16 @@
   - 代码上传与远端编译期间不提前占机，启动 `tmux` 前实时探测目标机 CPU / GPU 利用率并预检 `numactl` 绑定能力（缺失绑定能力直接报错失败，不静默降级）。
   - 取消与超时操作与启动临界区互斥协调，显式确认远端 `tmux` 会话及进程组退出后才释放资源并 CAS 写入终态，杜绝残留进程与新任务冲突或并发覆盖终态。
   - 运行结束后通过流式限额 Tar-over-SSH（限制压缩包、解包总量、单文件大小与文件数）安全回收 `metrics.json`、`result.csv` 与声明产物，支持大文件分页浏览、多运行横向指标对比柱图及 `reports/` Markdown 报告归档。
+
+---
+
+## 系统总体架构
+
+<p align="center">
+  <img src="./docs/assets/architecture.zh-CN.drawio.png" alt="LabOps 系统总体架构图" width="100%" />
+</p>
+
+> 可编辑的 draw.io 架构源文件：[`docs/assets/architecture.zh-CN.drawio`](./docs/assets/architecture.zh-CN.drawio)（同时已内嵌于 `architecture.zh-CN.drawio.png` 元数据中）。
 
 ---
 
@@ -74,7 +88,7 @@ LabOps/
 │   │   └── views/               # 七大工作台主页面及五个独立详情子视图
 │   └── vite.config.ts           # 构建输出至 backend/labops/static/
 ├── scripts/                     # 跨平台一键构建与启动脚本 (start.ps1 / start.sh)
-├── docs/                        # 中英双语交互规格说明与完整技术方案设计文档
+├── docs/                        # 中英双语规格说明、技术方案文档与 draw.io 架构图资源
 ├── exp_workspace/               # 正式工作区目录 (首次运行自动创建空白结构，Git 忽略)
 └── demo_workspace/              # 点击「演示与导览」时按需生成的隔离沙箱目录 (Git 忽略)
 ```

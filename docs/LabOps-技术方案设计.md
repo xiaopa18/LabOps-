@@ -12,35 +12,9 @@
 
 LabOps 采用**本地单机后端 + 文件系统 AI 协议接口 + SQLite 状态与关系索引 + 无状态 SSH 远端执行 + Vue 3 / TDesign Web 界面**的五层架构，目标服务器无需预装常驻 Agent 守护进程，仅依赖标准 Linux OpenSSH、`tmux`、`numactl` 及常规编译运行环境即可接入。
 
-```mermaid
-flowchart TB
-    subgraph Local["本地控制端 (Windows / macOS / Linux)"]
-        UI["Web 控制台 (Vue 3 + TypeScript + TDesign)"]
-        API["FastAPI 异步核心服务 (127.0.0.1 同源隔离)"]
-        DB[("SQLite (WAL 模式状态与索引)")]
-        WS["exp_workspace/ (外部 AI 文件协议层)"]
-        SSH["无状态 SSH 传输层 (调用系统 OpenSSH)"]
-    end
+![LabOps 系统总体架构图](./assets/architecture.zh-CN.drawio.png)
 
-    subgraph ExternalAI["外部 AI 与科研人员"]
-        Agent["外部 AI Agent (读写代码草稿 / 任务 / 报告)"]
-    end
-
-    subgraph Remote["远端 Linux 实验服务器集群"]
-        Cache["~/.cache/labops/ (C++ 编译缓存与微基准二进制)"]
-        Tmux["tmux 会话 + numactl + CUDA_VISIBLE_DEVICES"]
-        Data["数据集物理目录 (/data/... 或 /mnt/...)"]
-    end
-
-    UI <-->|"REST API + SSE 实时事件流"| API
-    API <-->|"aiosqlite 异步事务"| DB
-    API <-->|"watchfiles 监听 + 原子归档"| WS
-    Agent <-->|"遵循 AGENT_PROTOCOL.md 交换文件"| WS
-    API -->|"单次管道脚本 / Tar-over-SSH"| SSH
-    SSH <-->|"读取 ~/.ssh/config 免密连接"| Cache
-    SSH <-->|"探测 / 启动 / 超时监控 / 取消 / 回收"| Tmux
-    Tmux -->|"按登记路径读取"| Data
-```
+> 可编辑 draw.io 源文件：[`docs/assets/architecture.zh-CN.drawio`](./assets/architecture.zh-CN.drawio)
 
 ### 1.2 核心设计原则
 

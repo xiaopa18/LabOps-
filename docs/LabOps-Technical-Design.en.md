@@ -12,37 +12,9 @@ This document specifies the complete production architecture of **LabOps**, base
 
 LabOps adopts a **Local Single-Process Async Backend + Filesystem AI Agent Protocol + SQLite WAL State & Lineage Index + Stateless OpenSSH Remote Execution + Vue 3 / TDesign Bilingual Web Console** architecture. Remote Linux compute nodes require **zero persistent agent daemons**—only standard OpenSSH, `python3`, `tmux`, `tar`, `timeout`, and `numactl` (when NUMA pinning is requested).
 
-```mermaid
-flowchart TB
-    subgraph Local["Local Controller (Windows / macOS / Linux)"]
-        UI["Web Console (Vue 3 + TypeScript + TDesign · EN / 中文)"]
-        API["FastAPI Async Core (127.0.0.1 Same-Origin Guard)"]
-        DB[("SQLite (WAL State & Lineage Index)")]
-        WS["exp_workspace/ (Production AI File Protocol)"]
-        DEMO["demo_workspace/ (Isolated Sandbox · Real SSH Blocked)"]
-        SSH["Stateless SSH Transport (System OpenSSH + Streaming Tar)"]
-    end
+![LabOps System Architecture](./assets/architecture.drawio.png)
 
-    subgraph ExternalAI["External AI Agents & Researchers"]
-        Agent["External AI Agent (Code Drafts / Tasks / Reports)"]
-    end
-
-    subgraph Remote["Remote Linux Compute Cluster"]
-        Cache["~/.cache/labops/ (C++ Build Cache & Micro-Benchmarks)"]
-        Tmux["Namespaced tmux + numactl + CUDA_VISIBLE_DEVICES"]
-        Data["Dataset Physical Directories (/data/... or /mnt/...)"]
-    end
-
-    UI <-->|"REST API + SSE Real-Time Stream"| API
-    API <-->|"aiosqlite Serial-Write Transactions"| DB
-    API <-->|"watchfiles + Optimistic Read-Only Archive"| WS
-    API -.->|"X-LabOps-Env: demo"| DEMO
-    Agent <-->|"AGENT_PROTOCOL(.en).md"| WS
-    API -->|"Single-Shot Pipelined SSH / Tar-over-SSH"| SSH
-    SSH <-->|"~/.ssh/config"| Cache
-    SSH <-->|"Probe / Launch / Verified Stop / Stream Pull"| Tmux
-    Tmux -->|"Resolved Mount Path"| Data
-```
+> Editable draw.io source: [`docs/assets/architecture.drawio`](./assets/architecture.drawio)
 
 ### 1.2 Core Engineering Principles
 
