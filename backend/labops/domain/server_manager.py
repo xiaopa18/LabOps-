@@ -11,7 +11,7 @@ from ..config import LabOpsSettings
 from ..db.connection import Database
 from ..errors import LabOpsError
 from ..events import EventBus
-from .ssh_transport import SSHTransport, list_ssh_config_hosts
+from .ssh_transport import SSHTransport
 from .workspace_fs import sha256_bytes
 
 
@@ -196,9 +196,51 @@ class ServerManager:
         if existing is not None:
             raise LabOpsError(409, "请输入有效且尚未登记的 SSH Host 别名。")
 
-        cfg_info = await self.ssh.inspect_host_config(cleaned)
         interval = await self.get_probe_interval()
         now = int(time.time() * 1000)
+
+        # 演示沙箱严格隔离：绝不解析或连接真实 SSH 主机，仅在沙箱内登记模拟节点
+        if self.settings.is_demo:
+            caption = title.strip() or f"演示沙箱节点 ({cleaned})"
+            mock_topo = {
+                "gpu": ["NVIDIA A100 80GB", "NVIDIA A100 80GB"],
+                "gpuBusy": [4, 6],
+                "gpuMemory": [{"used": 1, "capacity": 80}, {"used": 2, "capacity": 80}],
+                "gpuNuma": [0, 1],
+                "disk": 28,
+                "numa": [
+                    {"id": 0, "cpu": 8, "mem": 18, "cores": 16, "capacity": 256, "cpulist": "0-15"},
+                    {"id": 1, "cpu": 6, "mem": 14, "cores": 16, "capacity": 256, "cpulist": "16-31"},
+                ],
+                "drives": [
+                    {
+                        "id": "nvme0n1",
+                        "mount": "/data",
+                        "media": "NVMe SSD",
+                        "used": 540,
+                        "capacity": 1920,
+                        "busy": 3,
+                        "io": [18, 9],
+                        "profile": [5200, 4100],
+                    }
+                ],
+            }
+            async with self.db.transaction() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO servers
+                    (alias, title, host_cmd, online, is_mock, probe_interval_sec, topology_json, last_probe_at, created_at)
+                    VALUES (?, ?, ?, 1, 1, ?, ?, ?, ?)
+                    """,
+                    (cleaned, caption, f"mock-ssh {cleaned}", interval, json.dumps(mock_topo, ensure_ascii=False), now, now),
+                )
+            updated_demo = await self.db.fetch_one("SELECT * FROM servers WHERE alias = ?", (cleaned,))
+            assert updated_demo is not None
+            serialized_demo = self.serialize_server_row(updated_demo)
+            self.events.publish("server.probed", {"alias": cleaned, "online": True})
+            return serialized_demo
+
+        cfg_info = await self.ssh.inspect_host_config(cleaned)
         caption = title.strip() or (
             f"{cfg_info.get('user', '') + '@' if cfg_info.get('user') else ''}{cfg_info.get('hostname', cleaned)}"
         )
@@ -275,19 +317,20 @@ class ServerManager:
         if row is None:
             raise LabOpsError(404, f"找不到已登记的服务器 {alias}。")
 
-        configured_hosts = list_ssh_config_hosts()
         now = int(time.time() * 1000)
 
-        # 仅在独立演示沙箱模式下，内置模拟节点维持模拟在线拓扑状态
-        if self.settings.is_demo and row["is_mock"] and alias not in configured_hosts:
+        # 独立演示沙箱模式下始终使用纯模拟探测，严禁访问本机任何真实 SSH 主机
+        if self.settings.is_demo:
             async with self.db.transaction() as conn:
                 await conn.execute(
-                    "UPDATE servers SET last_probe_at = ? WHERE alias = ?",
+                    "UPDATE servers SET is_mock = 1, last_probe_at = ? WHERE alias = ?",
                     (now, alias),
                 )
             updated = await self.db.fetch_one("SELECT * FROM servers WHERE alias = ?", (alias,))
             assert updated is not None
-            return self.serialize_server_row(updated)
+            serialized_demo = self.serialize_server_row(updated)
+            self.events.publish("server.probed", {"alias": alias, "online": serialized_demo["ready"]})
+            return serialized_demo
 
         try:
             res = await self.ssh.run_script(
@@ -360,20 +403,20 @@ class ServerManager:
         row = await self.db.fetch_one("SELECT * FROM servers WHERE alias = ?", (alias,))
         if row is None:
             raise LabOpsError(404, f"找不到服务器 {alias}。")
-        srv = self.serialize_server_row(row)
+        use_mock = bool(self.settings.is_demo)
+        srv = self.serialize_server_row(row) if use_mock else await self.probe_server(alias)
         if not srv["ready"]:
             raise LabOpsError(409, "当前主机离线，无法执行性能基准测试。")
 
         bindings = await self.get_running_bindings()
         srv_bind = bindings.get(alias, {"numa": {}, "gpu": {}})
+        cpu_thresh = srv["cpuThreshold"]
         gpu_thresh = srv["gpuThreshold"]
 
         tested = {"numa": 0, "gpu": 0, "disk": 0}
         skipped: list[str] = []
         now = int(time.time() * 1000)
         time_label = time.strftime("%m-%d %H:%M", time.localtime(now / 1000))
-        configured_hosts = list_ssh_config_hosts()
-        use_mock = bool(self.settings.is_demo and srv["isMock"] and alias not in configured_hosts)
 
         remote_bench_dir = ""
         if not use_mock:
@@ -382,9 +425,9 @@ class ServerManager:
         quoted_bench = self.ssh._quote_remote_dir(remote_bench_dir) if remote_bench_dir else ""
         updates: list[tuple[str, str, dict[str, Any]]] = []
 
-        # 1. NUMA 本地带宽
+        # 1. NUMA 本地带宽（同时依据实时 CPU 占用率与活跃进程判定是否空闲）
         for nid, node in enumerate(srv["numa"]):
-            if nid in srv_bind["numa"]:
+            if nid in srv_bind["numa"] or node.get("cpu", 0) >= cpu_thresh:
                 skipped.append(f"NUMA {nid}")
                 continue
             if use_mock:
@@ -467,7 +510,8 @@ class ServerManager:
         row = await self.db.fetch_one("SELECT * FROM servers WHERE alias = ?", (alias,))
         if row is None:
             raise LabOpsError(404, f"找不到服务器 {alias}。")
-        srv = self.serialize_server_row(row)
+        use_mock = bool(self.settings.is_demo)
+        srv = self.serialize_server_row(row) if use_mock else await self.probe_server(alias)
         if not srv["ready"]:
             raise LabOpsError(409, "当前主机离线，请选择在线主机。")
 
@@ -477,13 +521,15 @@ class ServerManager:
 
         bindings = await self.get_running_bindings()
         srv_bind = bindings.get(alias, {"numa": {}, "gpu": {}})
+        cpu_thresh = srv["cpuThreshold"]
         gpu_thresh = srv["gpuThreshold"]
 
         def is_avail(idx: int) -> bool:
             if kind == "gpu":
                 busy_val = srv["gpuBusy"][idx] if idx < len(srv["gpuBusy"]) else 0
                 return idx not in srv_bind["gpu"] and busy_val < gpu_thresh
-            return idx not in srv_bind["numa"]
+            cpu_val = srv["numa"][idx].get("cpu", 0) if idx < len(srv["numa"]) else 0
+            return idx not in srv_bind["numa"] and cpu_val < cpu_thresh
 
         available_ids = [i for i in range(total_devs) if is_avail(i)]
         if batch:
@@ -498,8 +544,6 @@ class ServerManager:
         if not pairs:
             return {"message": "当前没有可测的设备组合。", "count": 0, "pairBenchmarks": (await self.list_servers_state())["pairBenchmarks"]}
 
-        configured_hosts = list_ssh_config_hosts()
-        use_mock = bool(self.settings.is_demo and srv["isMock"] and alias not in configured_hosts)
         remote_bench_dir = ""
         if not use_mock:
             remote_bench_dir = await self._ensure_remote_bench_binaries(alias, need_gpu=(kind == "gpu"))

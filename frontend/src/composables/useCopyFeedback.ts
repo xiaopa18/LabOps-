@@ -1,4 +1,5 @@
 import { onUnmounted, ref } from 'vue';
+import { tr } from '@/i18n';
 
 /**
  * 铁律 10：反馈自熄，复制对勾 2.5s 后自动淡出恢复。
@@ -16,7 +17,7 @@ export function useCopyFeedback(durationMs = 2500) {
         copiedValue.value = '';
       }, durationMs);
     } catch {
-      window.prompt('复制路径', value);
+      window.prompt(tr('复制路径', 'Copy path'), value);
     }
   }
 

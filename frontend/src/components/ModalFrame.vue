@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue';
+import { tr } from '@/i18n';
 import LabIcon from './LabIcon.vue';
 
 defineProps<{
@@ -64,7 +65,12 @@ function onKeydown(event: KeyboardEvent) {
     >
       <header>
         <h2 id="modal-title">{{ title }}</h2>
-        <button type="button" class="icon-button" aria-label="关闭弹窗" @click="emit('close')">
+        <button
+          type="button"
+          class="icon-button"
+          :aria-label="tr('关闭弹窗', 'Close dialog')"
+          @click="emit('close')"
+        >
           <LabIcon name="close" />
         </button>
       </header>

@@ -706,9 +706,13 @@ async def get_report_asset(request: Request, rel_path: str) -> FileResponse:
 
 
 @router.get("/protocol", response_class=PlainTextResponse)
-async def get_agent_protocol_md(request: Request) -> str:
+async def get_agent_protocol_md(request: Request, lang: str = Query("zh-CN")) -> str:
+    from ..protocol_template import AGENT_PROTOCOL_EN_MD, AGENT_PROTOCOL_MD
+
     c = await _services(request)
-    p = safe_workspace_path(c.workspace.root, "AGENT_PROTOCOL.md")
-    if not p.is_file():
-        raise LabOpsError(404, "AGENT_PROTOCOL.md 不存在。")
-    return p.read_text(encoding="utf-8")
+    want_en = lang.lower().startswith("en")
+    fname = "AGENT_PROTOCOL.en.md" if want_en else "AGENT_PROTOCOL.md"
+    p = safe_workspace_path(c.workspace.root, fname)
+    if p.is_file():
+        return p.read_text(encoding="utf-8")
+    return AGENT_PROTOCOL_EN_MD if want_en else AGENT_PROTOCOL_MD

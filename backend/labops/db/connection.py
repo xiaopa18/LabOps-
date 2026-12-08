@@ -140,6 +140,8 @@ CREATE TABLE IF NOT EXISTS runs (
     date_label          TEXT NOT NULL DEFAULT '',
     error_tail          TEXT,
     build_log           TEXT,
+    cancel_requested    INTEGER NOT NULL DEFAULT 0,
+    stop_reason         TEXT,
     created_at          INTEGER NOT NULL,
     started_at          INTEGER,
     finished_at         INTEGER
@@ -200,6 +202,12 @@ class Database:
         self._conn = await aiosqlite.connect(str(self.db_path))
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA_SQL)
+        async with self._conn.execute("PRAGMA table_info(runs)") as cur:
+            existing_cols = {str(r["name"]) for r in await cur.fetchall()}
+        if "cancel_requested" not in existing_cols:
+            await self._conn.execute("ALTER TABLE runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
+        if "stop_reason" not in existing_cols:
+            await self._conn.execute("ALTER TABLE runs ADD COLUMN stop_reason TEXT")
         now = int(time.time() * 1000)
         await self._conn.execute(
             """

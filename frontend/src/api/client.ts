@@ -1,3 +1,5 @@
+import { tr, translateBackendMessage, useI18n } from '@/i18n';
+
 let currentApiEnv: 'prod' | 'demo' = 'prod';
 
 export function setActiveApiEnv(env: 'prod' | 'demo') {
@@ -44,7 +46,9 @@ export async function apiRequest<T>(
     if (qs) url += `?${qs}`;
   }
 
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    'Accept-Language': useI18n().locale.value,
+  };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
@@ -61,12 +65,18 @@ export async function apiRequest<T>(
 
   const contentType = response.headers.get('content-type') || '';
   if (!contentType.includes('application/json')) {
-    throw new ApiError(response.status || 503, '本地工作区后端服务未连接。');
+    throw new ApiError(
+      response.status || 503,
+      tr('本地工作区后端服务未连接。', 'Local workspace backend service is disconnected.'),
+    );
   }
 
   const data = await response.json();
   if (!response.ok) {
-    throw new ApiError(response.status, data?.error || '请求本地工作区接口失败。');
+    const errText = data?.error
+      ? translateBackendMessage(String(data.error))
+      : tr('请求本地工作区接口失败。', 'Request to local workspace API failed.');
+    throw new ApiError(response.status, errText);
   }
   return data as T;
 }

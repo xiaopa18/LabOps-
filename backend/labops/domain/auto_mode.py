@@ -12,7 +12,11 @@ from ..errors import LabOpsError
 from ..events import EventBus
 from .reconciler import WorkspaceManager
 from .scheduler import RunScheduler
-from .workspace_fs import safe_workspace_path, write_text_lf
+from .workspace_fs import safe_rmtree, safe_workspace_path, write_text_lf
+
+
+def _is_plain_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
 
 
 class AutoModeManager:
@@ -85,7 +89,7 @@ class AutoModeManager:
         numa: list[str],
         gpu: list[str],
     ) -> dict[str, Any]:
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
+        if not _is_plain_int(limit) or limit < 1 or not _is_plain_int(timeout) or timeout < 1:
             raise LabOpsError(400, "提交上限和超时上限都必须为正整数。")
         if not allowed:
             raise LabOpsError(400, "请至少允许一台服务器，并为每台允许的服务器明确选择 NUMA 或 GPU。")
@@ -194,6 +198,15 @@ class AutoModeManager:
                     break
                 await self._consume_single_auto_file(task_file, mode)
 
+    def _reject_without_trip(self, task_file: Path, rejected_dir: Path, stamp: int, error_msg: str) -> None:
+        dst = rejected_dir / f"{stamp}-{task_file.name}"
+        if task_file.exists():
+            task_file.replace(dst)
+            write_text_lf(
+                dst.with_suffix(".receipt.json"),
+                json.dumps({"ok": False, "error": error_msg}, ensure_ascii=False, indent=2) + "\n",
+            )
+
     async def _consume_single_auto_file(self, task_file: Path, mode: dict[str, Any]) -> None:
         processed_dir = safe_workspace_path(self.workspace.root, "tasks", "auto_inbox", "processed")
         rejected_dir = safe_workspace_path(self.workspace.root, "tasks", "auto_inbox", "rejected")
@@ -204,44 +217,72 @@ class AutoModeManager:
         try:
             payload = json.loads(task_file.read_text(encoding="utf-8").lstrip("\ufeff"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            dst = rejected_dir / f"{stamp}-{task_file.name}"
-            task_file.replace(dst)
-            write_text_lf(dst.with_suffix(".receipt.json"), json.dumps({"ok": False, "error": f"JSON 解析失败: {exc}"}, ensure_ascii=False, indent=2))
+            self._reject_without_trip(task_file, rejected_dir, stamp, f"JSON 解析失败: {exc}")
             return
 
-        items = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
-        if not items:
-            dst = rejected_dir / f"{stamp}-{task_file.name}"
-            task_file.replace(dst)
+        if isinstance(payload, list):
+            raw_items = payload
+        elif isinstance(payload, dict):
+            raw_items = [payload]
+        else:
+            self._reject_without_trip(task_file, rejected_dir, stamp, "任务 JSON 需要是单个对象或对象数组。")
+            return
+
+        if not raw_items:
+            self._reject_without_trip(task_file, rejected_dir, stamp, "批量任务必须至少包含一组。")
+            return
+        if any(not isinstance(entry, dict) or isinstance(entry, list) for entry in raw_items):
+            self._reject_without_trip(task_file, rejected_dir, stamp, "任务项必须是 JSON 对象。")
             return
 
         allowed_servers, allow_numa, allow_gpu = self._whitelist_maps(mode)
+        allowed_lower_map = {s.lower(): s for s in allowed_servers}
 
-        # 1. 先检查白名单熔断条件 (在自动冻结代码前检查)
-        for entry in items:
-            if not isinstance(entry, dict):
-                continue
+        # 1. 在任何磁盘归档前，先严格核查白名单与提交配额熔断条件
+        for entry in raw_items:
             res = entry.get("resources") if isinstance(entry.get("resources"), dict) else {}
-            srv = str(res.get("server") or "")
-            gpu_cnt = res.get("gpu_count", 0)
-            numa_ids = res.get("numa_ids")
-            numa_cnt = res.get("numa_count", len(numa_ids) if isinstance(numa_ids, list) else (1 if res.get("exclusive_numa") else 0))
-
-            if srv not in allowed_servers:
+            raw_srv = str(res.get("server") or "").strip()
+            matched_srv = allowed_lower_map.get(raw_srv.lower())
+            if not matched_srv:
                 await self._reject_and_trip(task_file, rejected_dir, stamp, "任务请求白名单之外的服务器，已切回审阅模式。")
                 return
-            srv_numa_allow = allow_numa.get(srv, [])
-            srv_gpu_allow = allow_gpu.get(srv, [])
+
+            srv_numa_allow = allow_numa.get(matched_srv, [])
+            srv_gpu_allow = allow_gpu.get(matched_srv, [])
+            gpu_cnt = res.get("gpu_count", 0)
+            numa_ids = res.get("numa_ids")
+            if "numa_count" in res:
+                numa_cnt = res.get("numa_count")
+            elif isinstance(numa_ids, list):
+                numa_cnt = len(numa_ids)
+            elif isinstance(res.get("exclusive_numa"), bool):
+                numa_cnt = 1 if res.get("exclusive_numa") else 0
+            else:
+                numa_cnt = None
+
             if (
-                (isinstance(gpu_cnt, int) and gpu_cnt > len(srv_gpu_allow))
-                or (isinstance(numa_cnt, int) and numa_cnt > len(srv_numa_allow))
-                or (isinstance(numa_ids, list) and any(nid not in srv_numa_allow for nid in numa_ids))
+                (_is_plain_int(gpu_cnt) and gpu_cnt > len(srv_gpu_allow))
+                or (_is_plain_int(numa_cnt) and numa_cnt > len(srv_numa_allow))
+                or (
+                    isinstance(numa_ids, list)
+                    and any((not _is_plain_int(nid) or nid not in srv_numa_allow) for nid in numa_ids)
+                )
             ):
                 await self._reject_and_trip(task_file, rejected_dir, stamp, "任务请求白名单之外的资源，已切回审阅模式。")
                 return
 
+            # 若该服务器未授权任何白名单 NUMA 节点，且任务也未申请任何白名单 GPU，禁止无约束裸跑
+            if _is_plain_int(gpu_cnt) and gpu_cnt == 0 and _is_plain_int(numa_cnt) and numa_cnt == 0 and not srv_numa_allow:
+                await self._reject_and_trip(
+                    task_file,
+                    rejected_dir,
+                    stamp,
+                    "任务未申请任何白名单允许的 NUMA 或 GPU 资源，已切回审阅模式。",
+                )
+                return
+
         remaining_quota = mode["limit"] - mode["submitted"]
-        if len(items) > remaining_quota:
+        if len(raw_items) > remaining_quota:
             await self._reject_and_trip(
                 task_file,
                 rejected_dir,
@@ -251,33 +292,79 @@ class AutoModeManager:
             )
             return
 
-        # 2. 若声明了 draft_folder，先自动冻结草稿为 auto 版本
-        frozen_versions: list[str] = []
+        # 2. 整批无副作用预校验（草稿可归档性 + 全字段/数据集/拓扑结构校验），通过前绝不写入正式目录
+        prepared_items = [dict(entry) for entry in raw_items]
+        archive_plan: list[dict[str, Any]] = []
+        planned_versions: dict[tuple[str, str], str] = {}
+        plan_sources: dict[tuple[str, str], tuple[str, str | None]] = {}
+
         try:
-            for idx, entry in enumerate(items):
+            for idx, entry in enumerate(prepared_items):
                 draft_folder = entry.get("draft_folder")
-                if draft_folder:
-                    algo_id = str(entry.get("algorithm_id") or "")
-                    parent_id = entry.get("parent_id")
+                if draft_folder is not None:
+                    if not isinstance(draft_folder, str) or not draft_folder.strip():
+                        raise LabOpsError(400, f"第 {idx + 1} 组：draft_folder 必须是非空字符串。")
+                    algo_id = str(entry.get("algorithm_id") or "").strip()
+                    raw_parent = entry.get("parent_id")
+                    norm_parent = str(raw_parent).strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
                     ver_id = str(entry.get("version_id") or "").strip()
                     if not ver_id:
                         seq_val = int(time.time() * 1000) % 100000 + idx
-                        ver_id = f"{parent_id or 'v0.1.0'}-auto.{seq_val}"
+                        ver_id = f"{norm_parent or 'v0.1.0'}-auto.{seq_val}"
                         entry["version_id"] = ver_id
                     msg = str(entry.get("commit_message") or "").strip() or "自主探索自动冻结版本"
-                    archived = await self.workspace.archive_version(
-                        algo_id=algo_id,
-                        folder=str(draft_folder),
-                        parent_id=str(parent_id) if parent_id else None,
-                        version_id=ver_id,
-                        expected_draft_rev=None,
-                        expected_parent_rev=None,
-                        message=msg,
-                        is_auto=True,
-                    )
-                    frozen_versions.append(archived["id"])
+                    vkey = (algo_id, ver_id.lower())
+                    if vkey in plan_sources:
+                        if plan_sources[vkey] != (draft_folder.strip(), norm_parent):
+                            raise LabOpsError(409, f"批量任务中版本号 {ver_id} 被绑定到了不同的草稿或前驱。")
+                    else:
+                        await self.workspace.preflight_archive_version(
+                            algo_id=algo_id,
+                            folder=draft_folder.strip(),
+                            parent_id=norm_parent,
+                            version_id=ver_id,
+                            message=msg,
+                        )
+                        planned_versions[vkey] = ver_id
+                        plan_sources[vkey] = (draft_folder.strip(), norm_parent)
+                        archive_plan.append(
+                            {
+                                "algo_id": algo_id,
+                                "folder": draft_folder.strip(),
+                                "parent_id": norm_parent,
+                                "version_id": ver_id,
+                                "message": msg,
+                            }
+                        )
 
-            validated = await self.scheduler.validate_payload(items, allow_auto_fields=True)
+            await self.scheduler.validate_payload(
+                prepared_items,
+                allow_auto_fields=True,
+                planned_versions=planned_versions,
+            )
+        except LabOpsError as exc:
+            self._reject_without_trip(task_file, rejected_dir, stamp, exc.message)
+            return
+
+        # 3. 正式执行自动归档与原子入队；若中途发生并发冲突或异常，完整回滚本批已归档版本
+        created_archives: list[tuple[str, str]] = []
+        frozen_versions: list[str] = []
+        try:
+            for plan in archive_plan:
+                archived = await self.workspace.archive_version(
+                    algo_id=plan["algo_id"],
+                    folder=plan["folder"],
+                    parent_id=plan["parent_id"],
+                    version_id=plan["version_id"],
+                    expected_draft_rev=None,
+                    expected_parent_rev=None,
+                    message=plan["message"],
+                    is_auto=True,
+                )
+                created_archives.append((plan["algo_id"], archived["id"]))
+                frozen_versions.append(archived["id"])
+
+            validated = await self.scheduler.validate_payload(prepared_items, allow_auto_fields=True)
             runs = await self.scheduler.enqueue_jobs(
                 validated,
                 is_auto=True,
@@ -285,13 +372,14 @@ class AutoModeManager:
                 allow_numa_by_server=allow_numa,
                 allow_gpu_by_server=allow_gpu,
             )
-        except LabOpsError as exc:
-            dst = rejected_dir / f"{stamp}-{task_file.name}"
-            task_file.replace(dst)
-            write_text_lf(
-                dst.with_suffix(".receipt.json"),
-                json.dumps({"ok": False, "error": exc.message}, ensure_ascii=False, indent=2) + "\n",
-            )
+        except Exception as exc:
+            for a_id, v_id in reversed(created_archives):
+                try:
+                    await self.workspace.rollback_archived_version(a_id, v_id)
+                except Exception:
+                    pass
+            err_msg = exc.message if isinstance(exc, LabOpsError) else f"自动归档入队异常: {exc}"
+            self._reject_without_trip(task_file, rejected_dir, stamp, err_msg)
             return
 
         new_submitted = mode["submitted"] + len(runs)
@@ -364,7 +452,7 @@ class AutoModeManager:
             )
             return {"tripped": True, "message": state["last"], "mode": state}
 
-        allowed_servers, allow_numa, allow_gpu = self._whitelist_maps(mode)
+        _, allow_numa, allow_gpu = self._whitelist_maps(mode)
         srv_row = None
         for s_id in mode["allowed"]:
             candidate = await self.db.fetch_one("SELECT * FROM servers WHERE alias = ? AND online = 1", (s_id,))
@@ -382,12 +470,11 @@ class AutoModeManager:
             state = await self.trip_to_review_mode("任务资源超出白名单，已切回审阅模式。", event_type="TRIPPED_RESOURCE")
             return {"tripped": True, "message": state["last"], "mode": state}
 
-        # 查找在该服务器上有路径的数据集与首个带版本的算法
         ds_rows = await self.db.fetch_all("SELECT * FROM datasets ORDER BY updated_at ASC")
         chosen_ds = None
         for d in ds_rows:
             paths = json.loads(d["server_paths_json"] or "{}")
-            if srv_id in paths:
+            if any(k.lower() == srv_id.lower() for k in paths):
                 chosen_ds = d
                 break
         if chosen_ds is None:
@@ -412,36 +499,6 @@ class AutoModeManager:
         next_num = await self.db.get_kv("next_run_number", 111)
         new_ver_id = f"{parent_ver['version_id']}-auto.{next_num}"
         auto_draft_folder = f"auto-explore-{next_num}"
-        parent_dir = safe_workspace_path(self.workspace.root, "algos", algo["id"], "versions", parent_ver["version_id"])
-        draft_dir = safe_workspace_path(self.workspace.root, "algos", algo["id"], "drafts", auto_draft_folder)
-        draft_dir.mkdir(parents=True, exist_ok=True)
-
-        # 基于父版本生成真实草稿文件并原子归档为 auto 只读版本
-        for item in parent_dir.rglob("*"):
-            rel = item.relative_to(parent_dir)
-            if rel.parts[0].lower() in {"version.json", "commit.md", "diff.patch"}:
-                continue
-            target = draft_dir / rel
-            if item.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif item.is_file():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                content = item.read_bytes()
-                target.write_bytes(content)
-        marker_file = draft_dir / "auto_params.ini"
-        write_text_lf(marker_file, f"[auto]\nparent={parent_ver['version_id']}\nstep={next_num}\n")
-        write_text_lf(draft_dir / "commit.md", "自主探索参数扫描自动冻结版本\n")
-
-        await self.workspace.archive_version(
-            algo_id=algo["id"],
-            folder=auto_draft_folder,
-            parent_id=parent_ver["version_id"],
-            version_id=new_ver_id,
-            expected_draft_rev=None,
-            expected_parent_rev=None,
-            message="自主探索参数扫描",
-            is_auto=True,
-        )
 
         job_payload = {
             "algorithm_id": algo["id"],
@@ -454,14 +511,57 @@ class AutoModeManager:
             },
             "config": {"ef_search": 96, "top_k": 10},
         }
-        validated = await self.scheduler.validate_payload(job_payload)
-        runs = await self.scheduler.enqueue_jobs(
-            validated,
-            is_auto=True,
-            timeout_min=mode["timeout"],
-            allow_numa_by_server=allow_numa,
-            allow_gpu_by_server=allow_gpu,
+        # 先预检任务载荷，确保入队参数 100% 合法后再落盘生成草稿与归档
+        await self.scheduler.validate_payload(
+            job_payload,
+            planned_versions={(algo["id"], new_ver_id.lower()): new_ver_id},
         )
+
+        parent_dir = safe_workspace_path(self.workspace.root, "algos", algo["id"], "versions", parent_ver["version_id"])
+        draft_dir = safe_workspace_path(self.workspace.root, "algos", algo["id"], "drafts", auto_draft_folder)
+        draft_dir.mkdir(parents=True, exist_ok=True)
+
+        for item in parent_dir.rglob("*"):
+            rel = item.relative_to(parent_dir)
+            if rel.parts[0].lower() in {"version.json", "commit.md", "diff.patch"}:
+                continue
+            target = draft_dir / rel
+            if item.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif item.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(item.read_bytes())
+        write_text_lf(draft_dir / "auto_params.ini", f"[auto]\nparent={parent_ver['version_id']}\nstep={next_num}\n")
+        write_text_lf(draft_dir / "commit.md", "自主探索参数扫描自动冻结版本\n")
+
+        archived_ok = False
+        try:
+            await self.workspace.archive_version(
+                algo_id=algo["id"],
+                folder=auto_draft_folder,
+                parent_id=parent_ver["version_id"],
+                version_id=new_ver_id,
+                expected_draft_rev=None,
+                expected_parent_rev=None,
+                message="自主探索参数扫描",
+                is_auto=True,
+            )
+            archived_ok = True
+            validated = await self.scheduler.validate_payload(job_payload)
+            runs = await self.scheduler.enqueue_jobs(
+                validated,
+                is_auto=True,
+                timeout_min=mode["timeout"],
+                allow_numa_by_server=allow_numa,
+                allow_gpu_by_server=allow_gpu,
+            )
+        except Exception:
+            if archived_ok:
+                await self.workspace.rollback_archived_version(algo["id"], new_ver_id)
+            if draft_dir.exists():
+                await asyncio.to_thread(safe_rmtree, draft_dir)
+            raise
+
         run = runs[0]
         new_submitted = mode["submitted"] + 1
         now_ms = int(time.time() * 1000)
@@ -472,15 +572,23 @@ class AutoModeManager:
             )
 
         if scenario == "timeout":
-            bound_n = numa_allow[: (1 if numa_allow else 0)]
+            topo = json.loads(srv_row["topology_json"] or "{}")
+            gpu_numa = topo.get("gpuNuma") or []
             bound_g = gpu_allow[: (1 if gpu_allow else 0)]
+            if numa_allow:
+                bound_n = numa_allow[:1]
+            elif bound_g and bound_g[0] < len(gpu_numa):
+                bound_n = [int(gpu_numa[bound_g[0]])]
+            else:
+                bound_n = []
             from .scheduler import format_binding_label
 
             async with self.db.transaction() as conn:
                 await conn.execute(
                     """
                     UPDATE runs
-                    SET executed_server = ?, bound_numa_ids_json = ?, bound_gpu_ids_json = ?, binding_label = ?, started_at = ?
+                    SET executed_server = ?, bound_numa_ids_json = ?, bound_gpu_ids_json = ?,
+                        binding_label = ?, cancel_requested = 1, stop_reason = 'timeout', started_at = ?
                     WHERE id = ?
                     """,
                     (

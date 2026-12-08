@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { reactive } from 'vue';
+import { tr } from '@/i18n';
 import type { DatasetTreeNode } from '@/types/labops';
 import LabIcon from './LabIcon.vue';
 import SmoothFold from './SmoothFold.vue';
@@ -43,7 +44,7 @@ function toggle(name: string) {
         </button>
         <SmoothFold :open="isExpanded(node)" class="tree-fold">
           <DatasetTree v-if="node.children.length" :nodes="node.children" :level="level + 1" />
-          <p v-else class="tree-empty">空文件夹</p>
+          <p v-else class="tree-empty">{{ tr('空文件夹', 'Empty folder') }}</p>
         </SmoothFold>
       </template>
       <div v-else class="tree-row tree-file">

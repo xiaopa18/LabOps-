@@ -1,5 +1,7 @@
 # LabOps 科研实验管理平台技术方案设计
 
+[English](./LabOps-Technical-Design.en.md) | **简体中文**
+
 本文档基于 [软件功能.md](../软件功能.md)、[LabOps-原型功能与交互规格.md](./LabOps-原型功能与交互规格.md) 以及现有原型代码（`prototype/server.cjs`、`prototype/workspace.cjs`、`prototype/app.js`），给出从演示原型演进为正式可用系统的完整工程技术方案。
 
 ---
@@ -108,6 +110,7 @@ LabOps/
 │   ├── vite.config.ts                 # 开发期代理 127.0.0.1:4185，生产构建输出至 backend/labops/static/
 │   └── src/
 │       ├── styles/main.css            # 微明度色板、双环阴影、暗色字重补偿与聚光灯导览样式
+│       ├── i18n/                      # 响应式简体中文 / English 双语引擎与动态状态翻译器
 │       ├── tour/                      # 可复用、可扩展的聚光灯产品导览引擎 (Spotlight Product Tour)
 │       ├── composables/               # useSpringPane, useCopyFeedback
 │       ├── components/                # SmoothFold, FileDiffPanel, VersionDag, DatasetTree, LabModals 等
@@ -139,9 +142,9 @@ LabOps/
 - **本地推送至远端（上传算法源码或微基准代码）**：
   - Python 端在内存中使用标准库 `tarfile` 按 POSIX `pax` 格式打包目录，统一将文本/源码文件权限规范化为 `0644`（脚本 `0755`），过滤 `.git`、`.venv`、`__pycache__`、`build`、`node_modules` 及符号链接。
   - 通过管道直接写入 `ssh <alias> "mkdir -p '<remote_dir>' && tar -xzf - -C '<remote_dir>'"` 的 `stdin`。
-- **远端回收至本地（拉取运行产物与日志）**：
-  - 远端执行 `tar -czf - -C '<remote_run_dir>' output build.log error.tail exit_code` 输出至 `stdout`。
-  - 本地流式接收并在内存中校验每个 `TarInfo.name`（拒绝绝对路径、`..` 跳转及符号链接/设备文件，防止恶意实验程序构造 Zip-Slip 路径穿越），安全落地至 `exp_workspace/runs/<RUN-ID>/`。
+- **远端回收至本地（流式限额拉取运行产物与日志）**：
+  - 远端执行 `tar -czf -` 将存在的 `output`、`error.tail`、`stdout.log`、`stderr.log` 流式输出至 `stdout`。
+  - 本地绝不将整个归档缓冲在内存中，而是按 `64 KiB` 分块流式写入临时文件并以 `tarfile.open(..., mode="r|gz")` 纯流式逐项解包：一方面拦截绝对路径、`..` 跳转及软硬链接/设备文件（防 Zip-Slip 路径穿越）；另一方面按**真实读写字节数**强制执行四重配额保护（压缩流上限 `128 MiB`、解包总字节上限 `256 MiB`、单文件上限 `64 MiB`、条目数上限 `500`），超限时立即终止子进程并清理半成品文件，防止大输出耗尽本地内存或磁盘。
 
 ### 3.3 本地跨平台文件系统细节（Windows vs POSIX）
 
@@ -149,7 +152,7 @@ LabOps/
 | --- | --- | --- |
 | **协议路径表达** | 入库与 API 统一转换为 `PurePosixPath`（如 `algos/vector-hnsw/drafts/v0.4.2/`），物理 I/O 时由 `Path(workspace_root, *posix_parts)` 解析。 | 原生一致。 |
 | **文件名合法性** | 延续 `prototype/workspace.cjs` 规则，拦截 `\ / : * ? " < > \|`、控制字符、末尾空格/点号以及 `CON`/`PRN`/`AUX`/`NUL`/`COM1-9`/`LPT1-9` 保留名。 | 同步开启同一套严格校验，保证工作区目录跨系统可迁移。 |
-| **归档版本只读锁** | 对归档文件调用 `os.chmod(path, stat.S_IREAD)` 设置 NTFS 只读属性；异常回滚删除临时目录时通过 `shutil.rmtree(..., onexc=unlock_and_retry)` 先补写权限再清理。 | 对归档代码文件调用 `os.chmod(path, 0o444)`。 |
+| **归档版本只读锁** | 对归档文件调用 `os.chmod(path, stat.S_IREAD)` 设置 NTFS 只读属性；清理只读目录时 `safe_rmtree` 按 `sys.version_info >= (3, 12)` 自适应分发 `onexc` 或 Python 3.11 的 `onerror` 回调先补写权限再删除。 | 对归档代码文件调用 `os.chmod(path, 0o444)`，同一套 Python 3.11/3.12+ 兼容删除逻辑。 |
 | **`diff.patch` 生成** | 使用 Python `difflib.unified_diff` 按排序后的相对路径逐文件生成兼容 `diff -ruN` 语法的 UTF-8 补丁（二进制文件输出 SHA-256 指纹行，换行符归一对比但保留只换行变更提示）。 | 同一套纯 Python 确定性逻辑，确保两端字节级一致。 |
 
 ---
@@ -285,6 +288,8 @@ CREATE TABLE runs (
     elapsed_sec         REAL,
     error_tail          TEXT,
     build_log_summary   TEXT,
+    cancel_requested    INTEGER NOT NULL DEFAULT 0,      -- 持久化取消/超时停止意图，协调编译与远端强杀
+    stop_reason         TEXT,                            -- 'cancel' 或 'timeout'
     created_at          INTEGER NOT NULL,
     started_at          INTEGER,
     finished_at         INTEGER
@@ -361,7 +366,7 @@ CREATE TABLE reports (
 | --- | --- | --- |
 | **单 NUMA 本地内存读写** | `host_bench.cpp`：使用 `sched_setaffinity` 将 OpenMP 线程组固定在节点 $i$ 的物理核上，通过 Linux `syscall(SYS_mbind, ..., MPOL_BIND)` 将 1 GiB 数组物理页严格锁定在节点 $i$，运行矢量化 Triad/Copy/Write 内核（预热 2 轮 + 计时 5 轮）。直接使用系统调用避免依赖目标机安装 `libnuma-dev` 头文件。 | `read` (GB/s), `write` (GB/s) |
 | **跨 NUMA 有向内存矩阵 ($i \to j$)** | `host_bench.cpp`：线程严格绑在源节点 $i$，目标内存页通过 `SYS_mbind` 强制分配并触页（First-Touch / Bind）在目标节点 $j$，分别实测源节点核读取目标节点内存、向目标节点内存写入的跨互连带宽。 | 有向矩阵 `[i][j]`：`read` (GB/s), `write` (GB/s) |
-| **单磁盘顺序读写** | `host_bench.cpp`：在挂载点目录下创建临时隐藏文件 `.labops_bench_<pid>.dat`（注册 `SIGINT/SIGTERM` 清理钩子确保中断不留垃圾文件），优先启用 `O_DIRECT` 4 MiB 对齐缓冲区顺序写入并读取 1 GiB 数据（不支持 `O_DIRECT` 的文件系统回退 `fdatasync` + `posix_fadvise(DONTNEED)`）。 | `read` (MB/s), `write` (MB/s) |
+| **单磁盘顺序读写** | `host_bench.cpp`：通过 `mkostemp(..., O_CLOEXEC)` 在目标挂载点以 `O_RDWR \| O_CREAT \| O_EXCL` (`0600`) 原子独占创建随机临时文件（不跟随符号链接、绝不使用 `O_TRUNC` 截断任何已有文件，注册 `SIGINT/SIGTERM` 清理钩子），直接在同一文件描述符上通过 `fcntl(F_SETFL, O_DIRECT)` 开启对齐直写（不支持时平滑回退 `fdatasync` + `posix_fadvise(DONTNEED)`）；全程校验分块完整写入、`fdatasync`、`lseek` 与完整读取，按**实际完成传输的字节数**计算吞吐，任何短写、短读或 I/O 错误均返回非零退出码标为测试失败。 | `read` (MB/s), `write` (MB/s) |
 | **单 GPU 算力与显存带宽** | `gpu_bench.cu`（`nvcc -O3 -lcublas`）：在目标卡上构造 $8192 \times 8192$ 矩阵，调用 `cublasGemmEx` 分别测试 FP32 与 FP16 Tensor Core 峰值吞吐；分配 1 GiB 显存运行 Device Copy Kernel 测量显存读写带宽。 | `fp32` (TFLOPS), `fp16` (TFLOPS), `bw` (GB/s) |
 | **跨 GPU 有向通信 ($A \to B$)** | `gpu_bench.cu`：测试 `cudaDeviceCanAccessPeer`，可用时开启 `cudaDeviceEnablePeerAccess` 走 NVLink / PCIe P2P 直接执行单向 `cudaMemcpyPeerAsync`（256 MiB × 20 次迭代，CUDA Event 计时）；不可直连时回退锁页主机内存（Pinned Memory）中转并标注链路模式。 | 有向矩阵 `[A][B]`：`bandwidth` (GB/s) |
 
@@ -374,35 +379,37 @@ sequenceDiagram
     participant R as 远端 Linux 主机 (SSH + tmux)
     participant W as 本地 exp_workspace/
 
-    S->>R: 1. 针对存在排队任务的在线主机执行即时轻量探测
-    R-->>S: 返回最新 NUMA / GPU 利用率快照
-    S->>DB: 2. 仅检查该机队首任务，拓扑亲和匹配空闲 NUMA 与 GPU 并原子占位
+    S->>R: 1. 针对存在排队任务的在线主机执行实时探测
+    R-->>S: 返回最新实时 NUMA CPU / GPU 利用率快照
     alt C++ 算法且远端 ~/.cache/labops/builds/<algo>/<ver> 未命中
-        S->>R: 3. Tar 流上传源码，flock 互斥执行 build 命令并缓存二进制
-        R-->>S: 返回编译状态与 build.log
+        S->>R: 2. 保持任务「排队中」(不提前占机)，Tar 流上传源码并 flock 互斥编译缓存
+        R-->>S: 返回编译状态与 build.log (期间若取消则立即中止，绝不拉起进程)
     end
-    S->>R: 4. 注入 config.json 与 runner.sh，启动 tmux 会话 (numactl + CUDA_VISIBLE_DEVICES)
-    loop 周期巡检 (每 3 秒批量检查该主机活动运行)
-        S->>R: 5. 检查 tmux 会话与 exit_code 文件 (自主任务校验超时)
+    S->>R: 3. 进入单任务互斥锁：复检未取消、复测实时占用率、预检 tmux / numactl 绑定能力
+    S->>R: 4. 注入 config.json 与 runner.sh，在隔离命名空间启动 tmux 会话并原子落库「运行中」
+    loop 周期巡检 (每 2.5 秒批量检查活动运行与待终止任务)
+        S->>R: 5. 检查 exit_code / tmux 状态；对取消或超时任务执行进程组终止并验证彻底退出
     end
-    R-->>S: 6. 捕获终态 exit_code、耗时与错误日志尾部
-    S->>R: 7. Tar 流回收 output/ (metrics.json, result.csv 及声明的 artifacts)
+    R-->>S: 6. 捕获终态 exit_code 或确认进程已退出 (LABOPS_STOP_CONFIRMED)
+    S->>R: 7. 流式限额 Tar 回收 output/ (限制压缩包、解包总量、单文件大小与文件数)
     S->>W: 8. 落盘 runs/<RUN-ID>/output/、run_meta.json、config.json
-    S->>DB: 9. 归档运行结果并释放设备锁，立即触发该主机下一队首调度
+    S->>DB: 9. CAS 条件更新终态 (防并发覆盖) 并释放资源追踪，唤醒下一轮实时负载调度
 ```
 
 **关键工程细节**：
-1. **数据集路径向实验程序的传递约定**：
-   - 根据规格说明，「正式执行器把参数原样写入 `config.json`，将其路径传给程序」，同时「提交任务时，根据选定服务器确定数据集路径」。
+1. **实时负载驱动调度（不提前占机）与工作区命名空间隔离**：
+   - 代码上传与远端编译阶段绝不提前将任务标为 `运行中` 或预占 GPU/NUMA；真正启动 `tmux` 前在任务级互斥锁内重新核查实时探测的 NUMA CPU 与 GPU 利用率（`< cpuThreshold` / `< gpuThreshold`），若编译期间主机被外部负载占满则保持 `排队中` 继续等待。
+   - 远端运行目录（`~/.cache/labops/runs/<ws_ns>/<RUN-ID>`）与会话名（`labops-<ws_ns>-<RUN-ID>`）均嵌入本地工作区路径哈希前缀 `<ws_ns>`，避免多工作区共用同一远端账号时产生目录或会话冲突。
+2. **数据集路径向实验程序的传递约定**：
    - 为兼顾原样配置与零侵入获取数据集路径，采用**三通道兼容注入**：
-     1. 若用户 `config` 中未定义 `"dataset_path"` 键，远端运行目录下的 `config.json` 自动附带 `"dataset_path": "<服务器实际路径>"`（本地归档的 `runs/<RUN-ID>/config.json` 保留原始任务参数，`run_meta.json` 完整记录解析后的服务器路径）；若程序不读取该键则完全无副作用，若读取则开箱即用。
+     1. 若用户 `config` 中未定义 `"dataset_path"` 键，远端运行目录下的 `config.json` 自动附带 `"dataset_path": "<服务器实际路径>"`（本地归档的 `runs/<RUN-ID>/config.json` 保留原始任务参数，`run_meta.json` 完整记录解析后的服务器路径）。
      2. 远端启动环境统一导出环境变量 `LABOPS_DATASET_PATH`、`LABOPS_DATASET_NAME`、`LABOPS_RUN_ID`。
      3. `algo.json` 的 `launch` 模板强制校验包含 `{config_path}` 和 `{output_path}`，同时可选支持 `{dataset_path}` 占位符展开（均使用 `shlex.quote` 安全转义）。
-2. **拓扑亲和资源选择（NUMA-GPU Affinity）**：
-   - 当任务未显式指定 `numa_ids` 但同时申请了 `numa_count > 0` 与 `gpu_count > 0` 时，调度器优先按 `gpuNuma` 拓扑同源性挑选配对的空闲 NUMA 节点与挂载在其下的空闲 GPU，避免训练/检索实验在默认调度下产生跨 Socket PCIe 性能退化。
-3. **进程级干净隔离与可靠取消**：
-   - `gpu_count == 0` 时显式设置 `export CUDA_VISIBLE_DEVICES=""`，防止程序默认初始化 GPU 0 干扰同机其他 GPU 实验。
-   - `runner.sh` 在独立进程组运行实验命令，无论正常退出还是信号退出均通过 `trap` 将 `$?` 写入 `exit_code` 文件。用户点击「确认取消」时，后端通过 SSH 向该 `tmux` 会话内的进程组发送 `SIGTERM`，等待最多 3 秒后执行 `SIGKILL` 并销毁 `tmux` 会话，杜绝孤儿孙进程残留占满显卡显存。
+3. **拓扑亲和与 `numactl` 强绑定预检（禁止静默去绑定降级）**：
+   - 当任务申请了 `numa_count > 0`（或处于自主探索模式受白名单 NUMA 约束）时，启动前必须在远端预检 `numactl --cpunodebind=... --membind=... true`；若目标机未安装 `numactl` 或不支持所选节点绑定，直接将任务归档为 `失败` 并提示原因，绝不静默剥离 `numactl` 无绑定运行。
+4. **启动与取消互斥协调、确认进程退出后释放资源及 CAS 防终态覆盖**：
+   - `gpu_count == 0` 时显式设置 `export CUDA_VISIBLE_DEVICES=""`。
+   - 用户取消或自主任务超时时，先在数据库标记 `cancel_requested = 1`（若尚在上传/编译阶段则直接打断准备协程并归档 `已取消`，绝不启动 `tmux`）。若远端会话已在运行，则按 `runner.pid` 与 `tmux pane_pid` 向进程组发送 `SIGTERM -> SIGKILL` 并显式校验会话及进程均已消失（`LABOPS_STOP_CONFIRMED`）；若 SSH 故障暂无法确认退出，保持 `运行中` 锁定资源并由后台巡检持续重试强杀，确认退出后才通过 `WHERE state IN ('排队中', '运行中')` CAS 写入终态，彻底杜绝残留进程与下一任务重叠分配资源或并发回调覆盖终态。
 
 ### 5.5 自主探索模式与三道熔断器（Circuit Breakers）
 
@@ -418,14 +425,13 @@ stateDiagram-v2
 ```
 
 **`tasks/auto_inbox/` 协议与执行规则**：
-- **支持自动草稿冻结**：`auto_inbox/*.json` 中的任务对象除标准字段外，支持可选传入 `"draft_folder": "<草稿目录名>"` 与 `"parent_id": "<前驱版本ID>"`（此时 `version_id` 可指定新版本号，或省略由系统自动生成 `<parent_id>-auto.<seq>`）。若直接引用已归档的 `version_id` 则无需再次冻结。
-- **白名单强约束（两级拦截）**：
-  1. **入队前拦截**：检查 `resources.server` 是否在 `allowed_servers` 内；若指定 `numa_ids` 则每个节点必须在 `allowed_numa[server]` 内；请求的 `numa_count` 与 `gpu_count` 不得超过该服务器被勾选白名单的同类设备总数。任一违反立即触发**熔断 1**，记录审计事由，切回审阅模式，并将违规任务文件移至 `tasks/auto_inbox/rejected/` 写入原因回执。
-  2. **调度期强绑定**：自动任务入队时携带本轮白名单快照 `allow_numa_ids` 与 `allow_gpu_ids`，即使服务器其他非白名单设备空闲，调度器也**仅从白名单设备子集中分配资源**。
+- **整批无副作用预校验与失败回滚恢复**：支持可选传入 `"draft_folder": "<草稿目录名>"` 与 `"parent_id": "<前驱版本ID>"`。在写入任何正式版本目录或数据库前，系统先完成整批任务的白名单检查、配额核验、草稿可归档性预检（`preflight_archive_version`）以及完整任务参数/数据集路径/拓扑校验；任一环节不通过直接整批拒绝，绝不残留孤立的已冻结版本。在归档与入队阶段若发生并发冲突或异常，自动回滚清理本批新建版本目录与索引。
+- **白名单强约束（两级拦截 + 零 NUMA 请求强绑定）**：
+  1. **入队前拦截**：检查 `resources.server` 是否在 `allowed_servers` 内；`numa_ids`、`numa_count` 与 `gpu_count` 不得超出该机白名单范围，且当未授权任何白名单 NUMA 节点时禁止提交零 GPU 的无约束任务。任一违反立即触发**熔断 1** 切回审阅模式并移至 `tasks/auto_inbox/rejected/` 写出原因回执。
+  2. **调度期强绑定**：自动任务入队时携带白名单快照 `allow_numa_ids` 与 `allow_gpu_ids`；即便自动任务传入 `numa_count: 0`，只要存在白名单 NUMA（或所选白名单 GPU 具有亲和 NUMA），调度器仍强制通过 `numactl` 将其约束在白名单空闲 NUMA 节点内运行，并按实际约束记录 `numa_ids` 资源分配，禁止跨全机无绑定裸跑。
 - **超时与次数熔断**：
-  - 远端 `runner.sh` 对自动任务包裹 `timeout --signal=TERM --kill-after=15s <timeout_min * 60>s`，退出码 `124` 或本地巡检计时超限即判定超时，归档运行为 `失败`，写入错误摘要 `[runner] 超过自主探索单任务超时上限`，并触发**熔断 3** 切回审阅模式。
-  - 每次成功入队一个运行项，`submitted_count += 1`；达到 `max_submissions` 时触发**熔断 2** 自动切回审阅模式（已入队运行继续按队列状态规则跑完）。
-  - 处理完成的任务文件移入 `tasks/auto_inbox/processed/` 并输出 `<filename>.receipt.json`（含 `run_ids`、`version_id`、`output_paths`），方便外部 AI 轮询 `runs/<RUN-ID>/run_meta.json` 形成全自动科研探索闭环。
+  - 远端 `runner.sh` 对自动任务包裹 `timeout --signal=TERM --kill-after=15s <timeout_min * 60>s`，本地巡检超限立即触发**熔断 3** 切回审阅模式，并在确认远端进程彻底退出后将运行归档为 `失败`（退出码 `124`）。
+  - 每次成功入队累计 `submitted_count`；达到 `max_submissions` 时触发**熔断 2** 自动切回审阅模式。处理完成的任务移入 `tasks/auto_inbox/processed/` 并输出 `<filename>.receipt.json`。
 
 ---
 
@@ -466,8 +472,9 @@ stateDiagram-v2
 | **10. 反馈自熄** | 复制对勾 `2.5s` 后自动淡出恢复。 | `useCopyFeedback(2500)` 管理路径复制按钮状态，点击后切换欠阻尼微弹对勾，`2500ms` 后平滑淡出恢复复制图标，剪贴板受限时回退手动复制框。 |
 
 **核心独立视图、双环境隔离沙箱与聚光灯产品导览（Spotlight Product Tour）**：
-- **正式工作区与演示沙箱双池隔离（`RuntimePool`）**：后端维护常驻的正式实例（绑定 `exp_workspace/`，默认零模拟种子、禁用模拟调度与模拟接收接口）与按需创建的演示实例（绑定独立的 `demo_workspace/` 与 `demo_workspace/.labops/labops.db`）。前端通过 `X-LabOps-Env: demo` 请求头与 `?env=demo` SSE 流无缝切换，支持一键重置模拟数据与随时退回正式环境。
+- **正式工作区与演示沙箱双池物理与传输双重隔离（`RuntimePool`）**：后端维护常驻的正式实例（绑定 `exp_workspace/`，默认零模拟种子、禁用模拟调度与模拟接收接口）与按需创建的演示实例（绑定独立的 `demo_workspace/` 与 `demo_workspace/.labops/labops.db`，并注入 `SSHTransport(allow_real_ssh=False)` 在传输层硬阻断任何真实 `ssh` 子进程派生；沙箱内的探测、基准测试、新增服务器与推进队列 100% 走纯模拟通道，即便主机别名与本机 `~/.ssh/config` 重名也绝不触碰真实服务器）。前端通过 `X-LabOps-Env: demo` 请求头与 `?env=demo` SSE 流无缝切换，支持一键重置模拟数据与随时退回正式环境。
 - **可复用聚光灯产品导览子系统（`frontend/src/tour/`）**：采用「声明式剧本注册表（`registerScenario`）+ 异步 `beforeEnter`/`afterLeave` 路由联动钩子 + SVG `<mask>` 动态圆角镂空 + 四周透明交互围栏（支持 `allowInteraction` 直接操作镂空区内控件）+ `1200/80` 过阻尼弹簧焦点平滑位移 + 视口碰撞自适应方位翻转」设计，任何新增功能模块均可零侵入注册专属导览剧本。
+- **响应式双语国际化子系统（`frontend/src/i18n/`）**：支持 `简体中文 (zh-CN)` 与 `English (en)` 一键实时切换（持久化至 `localStorage`），同步驱动 `<html lang>`、TDesign `<ConfigProvider>` 语言包、运行状态与拓扑资源等待/绑定动态文本、聚光灯导览双语剧本以及工作区双语协议文件（`AGENT_PROTOCOL.md` / `AGENT_PROTOCOL.en.md`）。
 - **空白起步全生命周期管理**：支持登记/删除算法（含可选生成初始代码草稿骨架与 `parent = null` 无前驱初始基线归档）、研究组增删改、服务器空闲阈值配置与移除、数据集增删改、终态运行记录清理及在线撰写/删除 Markdown 报告。
 - **审阅表单会话保持与版本演化 DAG**：从「待审阅收件箱」进入「逐文件 Diff 页（`#inbox/:id/diff`）」时，前驱版本、新版本号与提交说明保存在按草稿 ID 索引的会话字典中，返回时零丢失；`<VersionDag />` 基于拓扑分层布局绘制 SVG 有向无环图，支持大图滚动与节点平滑定位。
 

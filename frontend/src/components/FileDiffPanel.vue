@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import { tr, translateBackendMessage } from '@/i18n';
 import type { DiffFileEntry, DiffRow } from '@/types/labops';
 import LabIcon from './LabIcon.vue';
 
@@ -13,12 +14,19 @@ const emit = defineEmits<{
   'update:layout': [val: 'unified' | 'split'];
 }>();
 
-const STATUS_LABELS: Record<string, string> = {
-  added: '新增',
-  modified: '修改',
-  deleted: '删除',
-  uncompared: '未比较',
-};
+function statusLabel(status: string): string {
+  switch (status) {
+    case 'added':
+      return tr('新增', 'Added');
+    case 'modified':
+      return tr('修改', 'Modified');
+    case 'deleted':
+      return tr('删除', 'Deleted');
+    case 'uncompared':
+    default:
+      return tr('未比较', 'Uncompared');
+  }
+}
 
 const search = ref('');
 const selectedPath = ref('');
@@ -69,10 +77,14 @@ const splitPairs = computed<Array<[DiffRow | undefined, DiffRow | undefined]>>((
 
 <template>
   <div class="files-compare-layout">
-    <section class="panel compare-file-panel" aria-label="变更文件">
+    <section class="panel compare-file-panel" :aria-label="tr('变更文件', 'Changed files')">
       <label class="search-box">
         <LabIcon name="search" />
-        <input v-model="search" placeholder="筛选文件路径" aria-label="筛选变更文件" />
+        <input
+          v-model="search"
+          :placeholder="tr('筛选文件路径', 'Filter file paths')"
+          :aria-label="tr('筛选变更文件', 'Filter changed files')"
+        />
       </label>
       <div class="compare-file-list">
         <button
@@ -83,45 +95,53 @@ const splitPairs = computed<Array<[DiffRow | undefined, DiffRow | undefined]>>((
           :aria-pressed="file.path === activeFile?.path"
           @click="selectedPath = file.path"
         >
-          <span :class="`file-state state-${file.status}`">{{ STATUS_LABELS[file.status] }}</span>
+          <span :class="`file-state state-${file.status}`">{{ statusLabel(file.status) }}</span>
           <code :title="file.path">{{ file.path }}</code>
         </button>
-        <p v-if="!filteredFiles.length" class="diff-note">没有符合筛选条件的文件。</p>
+        <p v-if="!filteredFiles.length" class="diff-note">
+          {{ tr('没有符合筛选条件的文件。', 'No files match the current filter.') }}
+        </p>
       </div>
     </section>
 
-    <section v-if="activeFile" class="panel compare-diff-panel" aria-label="所选文件差异">
+    <section
+      v-if="activeFile"
+      class="panel compare-diff-panel"
+      :aria-label="tr('所选文件差异', 'Selected file diff')"
+    >
       <div class="compare-diff-head">
         <div class="file-heading">
           <LabIcon name="code" />
           <strong class="mono">{{ activeFile.path }}</strong>
-          <span :class="`file-state state-${activeFile.status}`">{{ STATUS_LABELS[activeFile.status] }}</span>
+          <span :class="`file-state state-${activeFile.status}`">{{ statusLabel(activeFile.status) }}</span>
           <template v-if="activeFile.added !== undefined">
             <span class="diff-count plus">+{{ activeFile.added }}</span>
             <span class="diff-count minus">−{{ activeFile.removed }}</span>
           </template>
         </div>
-        <div class="segmented small" role="group" aria-label="代码差异布局">
+        <div class="segmented small" role="group" :aria-label="tr('代码差异布局', 'Diff layout')">
           <button
             type="button"
             :class="{ chosen: layout === 'unified' }"
             :aria-pressed="layout === 'unified'"
             @click="emit('update:layout', 'unified')"
-          >统一</button>
+          >{{ tr('统一', 'Unified') }}</button>
           <button
             type="button"
             :class="{ chosen: layout === 'split' }"
             :aria-pressed="layout === 'split'"
             @click="emit('update:layout', 'split')"
-          >并排</button>
+          >{{ tr('并排', 'Split') }}</button>
         </div>
       </div>
 
       <div v-if="activeFile.rows?.length" class="diff-scroll">
-        <table v-if="layout === 'unified'" class="diff-table" aria-label="统一代码差异">
+        <table v-if="layout === 'unified'" class="diff-table" :aria-label="tr('统一代码差异', 'Unified diff')">
           <tbody>
             <tr v-for="(row, i) in activeFile.rows" :key="i" :class="`diff-${row[0]}`">
-              <td v-if="row[0] === 'gap'" colspan="4">省略 {{ row[3] }} 行未修改代码</td>
+              <td v-if="row[0] === 'gap'" colspan="4">
+                {{ tr(`省略 ${row[3]} 行未修改代码`, `${row[3]} unchanged lines hidden`) }}
+              </td>
               <template v-else>
                 <td>{{ row[1] ?? '' }}</td>
                 <td>{{ row[2] ?? '' }}</td>
@@ -131,9 +151,11 @@ const splitPairs = computed<Array<[DiffRow | undefined, DiffRow | undefined]>>((
             </tr>
           </tbody>
         </table>
-        <div v-else class="split-diff" aria-label="并排代码差异">
+        <div v-else class="split-diff" :aria-label="tr('并排代码差异', 'Side-by-side diff')">
           <template v-for="(pair, i) in splitPairs" :key="i">
-            <p v-if="pair[0]?.[0] === 'gap'" class="diff-gap">省略 {{ pair[0][3] }} 行未修改代码</p>
+            <p v-if="pair[0]?.[0] === 'gap'" class="diff-gap">
+              {{ tr(`省略 ${pair[0][3]} 行未修改代码`, `${pair[0][3]} unchanged lines hidden`) }}
+            </p>
             <div v-else class="split-row">
               <span :class="`diff-${pair[0]?.[0] || 'empty'}`">
                 <em>{{ pair[0]?.[1] ?? '' }}</em>
@@ -147,7 +169,9 @@ const splitPairs = computed<Array<[DiffRow | undefined, DiffRow | undefined]>>((
           </template>
         </div>
       </div>
-      <p v-else class="diff-note">{{ activeFile.reason || '空文件。' }}</p>
+      <p v-else class="diff-note">
+        {{ activeFile.reason ? translateBackendMessage(activeFile.reason) : tr('空文件。', 'Empty file.') }}
+      </p>
     </section>
   </div>
 </template>

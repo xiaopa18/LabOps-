@@ -12,13 +12,14 @@ from ..db.connection import Database
 from ..demo.seeder import seed_demo_sandbox
 from ..errors import LabOpsError
 from ..events import EventBus
-from ..protocol_template import AGENT_PROTOCOL_MD
+from ..protocol_template import AGENT_PROTOCOL_EN_MD, AGENT_PROTOCOL_MD
 from .schemas import is_safe_leaf, is_valid_version_id, parse_tags
 from .workspace_fs import (
     archive_draft_to_version,
     parse_dataset_files,
     parse_report_markdown,
     read_small_text,
+    safe_rmtree,
     safe_workspace_path,
     scan_code_tree,
     sha256_bytes,
@@ -54,6 +55,9 @@ class WorkspaceManager:
         protocol_path = self.root / "AGENT_PROTOCOL.md"
         if not protocol_path.exists():
             write_text_lf(protocol_path, AGENT_PROTOCOL_MD)
+        protocol_en_path = self.root / "AGENT_PROTOCOL.en.md"
+        if not protocol_en_path.exists():
+            write_text_lf(protocol_en_path, AGENT_PROTOCOL_EN_MD)
 
         # 仅在独立演示沙箱 (demo_workspace/) 首次初始化时写入模拟演示数据，正式环境保持纯净空白起步
         if self.settings.is_demo:
@@ -545,6 +549,66 @@ class WorkspaceManager:
             src.replace(dst)
         await self.scan_and_reconcile()
         self.events.publish("inbox.updated", {"consumed": draft_id})
+
+    async def preflight_archive_version(
+        self,
+        *,
+        algo_id: str,
+        folder: str,
+        parent_id: str | None,
+        version_id: str,
+        message: str = "",
+    ) -> None:
+        """在不写入磁盘与数据库的前提下，完整预校验草稿目录、前驱版本与目标版本号是否可合法归档。"""
+        algo_row = await self.db.fetch_one("SELECT id FROM algorithms WHERE id = ?", (algo_id,))
+        if algo_row is None:
+            raise LabOpsError(404, f"找不到已登记算法 {algo_id}。")
+
+        normalized_parent = parent_id.strip() if isinstance(parent_id, str) and parent_id.strip() else None
+        if not is_safe_leaf(algo_id) or not is_safe_leaf(folder) or not is_valid_version_id(version_id):
+            raise LabOpsError(400, "请检查算法标识、草稿目录和新版本号。")
+        if normalized_parent is not None and not is_valid_version_id(normalized_parent):
+            raise LabOpsError(400, "前驱版本号格式无效。")
+        if len(message) > 12_000:
+            raise LabOpsError(400, "提交说明最多 12000 字。")
+
+        draft_dir = safe_workspace_path(self.root, "algos", algo_id, "drafts", folder)
+        if not draft_dir.is_dir():
+            raise LabOpsError(409, "草稿目录已移走或变更，请刷新收件箱。")
+        draft_tree = await asyncio.to_thread(scan_code_tree, draft_dir)
+        if not draft_tree["files"]:
+            raise LabOpsError(409, "草稿目录中没有可归档的代码文件。")
+
+        if normalized_parent:
+            parent_dir = safe_workspace_path(self.root, "algos", algo_id, "versions", normalized_parent)
+            if not parent_dir.is_dir():
+                raise LabOpsError(409, "前驱版本目录不存在，请刷新收件箱。")
+
+        versions_root = safe_workspace_path(self.root, "algos", algo_id, "versions")
+        if versions_root.is_dir():
+            existing_names = {entry.name.lower() for entry in versions_root.iterdir() if entry.is_dir()}
+            if version_id.lower() in existing_names:
+                raise LabOpsError(409, "此算法已经有该版本号，请填写新版本号。")
+        existing_db = await self.db.fetch_one(
+            "SELECT version_id FROM algorithm_versions WHERE algo_id = ? AND version_id = ?",
+            (algo_id, version_id),
+        )
+        if existing_db is not None:
+            raise LabOpsError(409, "此算法已经有该版本号，请填写新版本号。")
+
+    async def rollback_archived_version(self, algo_id: str, version_id: str) -> None:
+        """回滚并清理尚未完成入队事务的新建自动归档版本目录与索引。"""
+        async with self._algo_lock(algo_id):
+            ver_dir = safe_workspace_path(self.root, "algos", algo_id, "versions", version_id)
+            if ver_dir.exists():
+                await asyncio.to_thread(safe_rmtree, ver_dir)
+            async with self.db.transaction() as conn:
+                await conn.execute(
+                    "DELETE FROM algorithm_versions WHERE algo_id = ? AND version_id = ?",
+                    (algo_id, version_id),
+                )
+        await self.scan_and_reconcile()
+        self.events.publish("inbox.updated", {"rolledBackVersion": version_id, "algo": algo_id})
 
     async def archive_version(
         self,

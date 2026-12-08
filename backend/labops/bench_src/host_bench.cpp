@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -58,14 +59,19 @@ static std::vector<int> parse_cpus(const char* spec) {
     return out;
 }
 
-static void bind_cpus(const std::vector<int>& cpus) {
-    if (cpus.empty()) return;
+static bool bind_cpus(const std::vector<int>& cpus) {
+    if (cpus.empty()) return true;
     cpu_set_t mask;
     CPU_ZERO(&mask);
+    int valid = 0;
     for (int c : cpus) {
-        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &mask);
+        if (c >= 0 && c < CPU_SETSIZE) {
+            CPU_SET(c, &mask);
+            ++valid;
+        }
     }
-    sched_setaffinity(0, sizeof(mask), &mask);
+    if (valid == 0) return false;
+    return sched_setaffinity(0, sizeof(mask), &mask) == 0;
 }
 
 static void* alloc_on_numa(size_t bytes, int node_id) {
@@ -74,7 +80,10 @@ static void* alloc_on_numa(size_t bytes, int node_id) {
     if (node_id >= 0 && node_id < 64) {
         unsigned long nodemask = (1UL << node_id);
 #ifdef SYS_mbind
-        syscall(SYS_mbind, ptr, bytes, MPOL_BIND, &nodemask, 64, 0);
+        if (syscall(SYS_mbind, ptr, bytes, MPOL_BIND, &nodemask, 64, 0) != 0) {
+            munmap(ptr, bytes);
+            return nullptr;
+        }
 #endif
     }
     // 强制预触页使物理页分配在目标 NUMA 节点
@@ -88,7 +97,10 @@ static void* alloc_on_numa(size_t bytes, int node_id) {
 }
 
 static int run_numa_bench(int mem_node, const std::vector<int>& thread_cpus) {
-    bind_cpus(thread_cpus);
+    if (!bind_cpus(thread_cpus)) {
+        std::fprintf(stderr, "sched_setaffinity failed\n");
+        return 1;
+    }
 #ifdef _OPENMP
     if (!thread_cpus.empty()) {
         omp_set_num_threads(static_cast<int>(thread_cpus.size()));
@@ -97,7 +109,7 @@ static int run_numa_bench(int mem_node, const std::vector<int>& thread_cpus) {
     const size_t bytes = 512ULL * 1024 * 1024;
     uint64_t* buf = static_cast<uint64_t*>(alloc_on_numa(bytes, mem_node));
     if (!buf) {
-        std::fprintf(stderr, "mmap failed\n");
+        std::fprintf(stderr, "numa allocation/mbind failed\n");
         return 1;
     }
     const size_t count = bytes / sizeof(uint64_t);
@@ -146,38 +158,87 @@ static int run_numa_bench(int mem_node, const std::vector<int>& thread_cpus) {
     return 0;
 }
 
-static std::string select_writable_bench_file(const std::string& mount_path) {
-    std::string suffix = "/.labops_io_bench_" + std::to_string(getpid()) + ".dat";
-    std::string direct = (mount_path == "/" ? "" : mount_path) + suffix;
-    int fd = open(direct.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+static int open_exclusive_temp_in_dir(const std::string& dir_path, std::string& created_path) {
+    std::string base = dir_path;
+    while (base.size() > 1 && base.back() == '/') {
+        base.pop_back();
+    }
+    std::string tmpl = (base == "/" ? "" : base) + "/.labops_io_bench_XXXXXX";
+    std::vector<char> mutable_tmpl(tmpl.begin(), tmpl.end());
+    mutable_tmpl.push_back('\0');
+    // mkostemp 以 O_RDWR | O_CREAT | O_EXCL (0600) 独占创建随机临时文件，不跟随符号链接且绝不截断已有文件
+    int fd = mkostemp(mutable_tmpl.data(), O_CLOEXEC);
     if (fd >= 0) {
-        close(fd);
-        return direct;
+        created_path.assign(mutable_tmpl.data());
+        return fd;
+    }
+    return -1;
+}
+
+static int create_exclusive_bench_file(const std::string& mount_path, std::string& out_path) {
+    int fd = open_exclusive_temp_in_dir(mount_path, out_path);
+    if (fd >= 0) {
+        return fd;
     }
     struct stat mount_st {};
     if (stat(mount_path.c_str(), &mount_st) == 0) {
         const char* fallbacks[] = {"/tmp", std::getenv("HOME")};
         for (const char* fb : fallbacks) {
-            if (!fb) continue;
+            if (!fb || !*fb) continue;
             struct stat fb_st {};
             if (stat(fb, &fb_st) == 0 && fb_st.st_dev == mount_st.st_dev) {
-                std::string candidate = std::string(fb) + suffix;
-                int cfd = open(candidate.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+                int cfd = open_exclusive_temp_in_dir(fb, out_path);
                 if (cfd >= 0) {
-                    close(cfd);
-                    return candidate;
+                    return cfd;
                 }
             }
         }
     }
-    return "";
+    out_path.clear();
+    return -1;
+}
+
+static bool write_block_full(int fd, const uint8_t* data, size_t block_bytes, size_t& transferred) {
+    size_t done = 0;
+    while (done < block_bytes) {
+        ssize_t n = write(fd, data + done, block_bytes - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        done += static_cast<size_t>(n);
+        transferred += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static bool read_block_full(int fd, uint8_t* data, size_t block_bytes, size_t& transferred) {
+    size_t done = 0;
+    while (done < block_bytes) {
+        ssize_t n = read(fd, data + done, block_bytes - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) {
+            // 提前到达 EOF，说明读取不完整
+            return false;
+        }
+        done += static_cast<size_t>(n);
+        transferred += static_cast<size_t>(n);
+    }
+    return true;
 }
 
 static int run_disk_bench(const char* mount_point) {
     signal(SIGINT, cleanup_handler);
     signal(SIGTERM, cleanup_handler);
-    std::string path = select_writable_bench_file(mount_point);
-    if (path.empty()) {
+    std::string path;
+    int fd = create_exclusive_bench_file(mount_point, path);
+    if (fd < 0 || path.empty()) {
         std::fprintf(stderr, "no writable directory on mount %s\n", mount_point);
         return 2;
     }
@@ -189,56 +250,91 @@ static int run_disk_bench(const char* mount_point) {
 
     void* aligned_buf = nullptr;
     if (posix_memalign(&aligned_buf, 4096, block) != 0 || !aligned_buf) {
+        close(fd);
         unlink(path.c_str());
+        g_cleanup_file.clear();
         return 1;
     }
     std::memset(aligned_buf, 0x5A, block);
 
-    int flags = O_CREAT | O_RDWR | O_TRUNC;
-#ifdef O_DIRECT
-    int fd = open(path.c_str(), flags | O_DIRECT, 0600);
-    bool direct_io = (fd >= 0);
-    if (fd < 0) fd = open(path.c_str(), flags, 0600);
-#else
-    int fd = open(path.c_str(), flags, 0600);
     bool direct_io = false;
-#endif
-    if (fd < 0) {
-        std::free(aligned_buf);
-        unlink(path.c_str());
-        return 1;
+#ifdef O_DIRECT
+    int cur_flags = fcntl(fd, F_GETFL);
+    if (cur_flags != -1 && fcntl(fd, F_SETFL, cur_flags | O_DIRECT) == 0) {
+        direct_io = true;
     }
+#endif
 
+    auto abort_bench = [&](const char* reason, int code) -> int {
+        std::fprintf(stderr, "disk bench failed: %s (errno=%d)\n", reason, errno);
+        close(fd);
+        unlink(path.c_str());
+        g_cleanup_file.clear();
+        std::free(aligned_buf);
+        return code;
+    };
+
+    size_t actual_written = 0;
     auto w0 = std::chrono::steady_clock::now();
     for (size_t i = 0; i < blocks; ++i) {
-        ssize_t n = write(fd, aligned_buf, block);
-        if (n != static_cast<ssize_t>(block)) break;
+        if (!write_block_full(fd, static_cast<const uint8_t*>(aligned_buf), block, actual_written)) {
+            if (direct_io && i == 0 && actual_written == 0 && errno == EINVAL) {
+                // 某些文件系统在 fcntl 开启 O_DIRECT 后首次 write 返回 EINVAL，安全退回普通缓存写
+                int base_flags = fcntl(fd, F_GETFL);
+                if (base_flags != -1 && fcntl(fd, F_SETFL, base_flags & ~O_DIRECT) == 0) {
+                    direct_io = false;
+                    w0 = std::chrono::steady_clock::now();
+                    if (write_block_full(fd, static_cast<const uint8_t*>(aligned_buf), block, actual_written)) {
+                        continue;
+                    }
+                }
+            }
+            return abort_bench("incomplete or failed write", 3);
+        }
     }
-    fdatasync(fd);
+    if (fdatasync(fd) != 0) {
+        return abort_bench("fdatasync failed", 3);
+    }
     auto w1 = std::chrono::steady_clock::now();
+    if (actual_written != total_bytes) {
+        return abort_bench("written byte count mismatch", 3);
+    }
+
     if (!direct_io) {
 #ifdef POSIX_FADV_DONTNEED
         posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
     }
-    lseek(fd, 0, SEEK_SET);
+    if (lseek(fd, 0, SEEK_SET) == static_cast<off_t>(-1)) {
+        return abort_bench("lseek failed", 3);
+    }
 
+    size_t actual_read = 0;
     auto r0 = std::chrono::steady_clock::now();
     for (size_t i = 0; i < blocks; ++i) {
-        ssize_t n = read(fd, aligned_buf, block);
-        if (n <= 0) break;
+        if (!read_block_full(fd, static_cast<uint8_t*>(aligned_buf), block, actual_read)) {
+            return abort_bench("incomplete or failed read", 3);
+        }
     }
     auto r1 = std::chrono::steady_clock::now();
+    if (actual_read != actual_written) {
+        return abort_bench("read byte count mismatch", 3);
+    }
 
     close(fd);
     unlink(path.c_str());
     g_cleanup_file.clear();
     std::free(aligned_buf);
 
-    double mb = static_cast<double>(total_bytes) / (1024.0 * 1024.0);
+    double w_mb = static_cast<double>(actual_written) / (1024.0 * 1024.0);
+    double r_mb = static_cast<double>(actual_read) / (1024.0 * 1024.0);
     double w_sec = std::chrono::duration<double>(w1 - w0).count();
     double r_sec = std::chrono::duration<double>(r1 - r0).count();
-    std::printf("{\"read\": %.0f, \"write\": %.0f}\n", mb / (r_sec > 1e-6 ? r_sec : 1e-6), mb / (w_sec > 1e-6 ? w_sec : 1e-6));
+    if (w_sec <= 0.0 || r_sec <= 0.0) {
+        std::fprintf(stderr, "invalid benchmark duration\n");
+        return 3;
+    }
+    std::printf("{\"read\": %.0f, \"write\": %.0f}\n", r_mb / r_sec, w_mb / w_sec);
     return 0;
 }
 

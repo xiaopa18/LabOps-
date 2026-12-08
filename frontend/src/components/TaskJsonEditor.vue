@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
+import { tr } from '@/i18n';
 
 const props = defineProps<{
   modelValue: string;
@@ -47,7 +48,7 @@ function onKeydown(event: KeyboardEvent) {
       spellcheck="false"
       autocapitalize="off"
       autocomplete="off"
-      aria-label="任务 JSON"
+      :aria-label="tr('任务 JSON', 'Task JSON')"
       @input="emit('update:modelValue', ($event.target as HTMLTextAreaElement).value)"
       @scroll="onScroll"
       @keydown="onKeydown"

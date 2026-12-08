@@ -45,7 +45,7 @@ class ServiceContainer:
         db = Database(cfg.db_path)
         await db.connect()
         events = EventBus()
-        ssh = SSHTransport()
+        ssh = SSHTransport(allow_real_ssh=not cfg.is_demo)
         workspace = WorkspaceManager(cfg, db, events)
         await workspace.initialize()
         servers = ServerManager(cfg, db, ssh, events)
@@ -144,8 +144,8 @@ def create_app(settings: LabOpsSettings | None = None, *, start_workers: bool = 
 
     app = FastAPI(
         title="LabOps",
-        version="0.2.0",
-        description="本地云端科研实验管理平台",
+        version="0.3.0",
+        description="Local-first AI & Database Research Experiment Management Platform",
         lifespan=lifespan,
     )
 
@@ -178,17 +178,25 @@ def create_app(settings: LabOpsSettings | None = None, *, start_workers: bool = 
     app.include_router(api_router)
 
     @app.get("/AGENT_PROTOCOL.md", response_class=PlainTextResponse)
+    @app.get("/AGENT_PROTOCOL.en.md", response_class=PlainTextResponse)
     async def serve_root_protocol(request: Request) -> str:
+        from .protocol_template import AGENT_PROTOCOL_EN_MD, AGENT_PROTOCOL_MD
+
         pool: RuntimePool = request.app.state.pool
         use_demo = (
             request.headers.get("x-labops-env", "").lower() == "demo"
             or request.query_params.get("env", "").lower() == "demo"
         )
+        want_en = (
+            request.url.path.endswith(".en.md")
+            or request.query_params.get("lang", "").lower().startswith("en")
+        )
         c = await pool.get_or_start_demo() if use_demo else await pool.get_prod()
-        proto = c.workspace.root / "AGENT_PROTOCOL.md"
-        if not proto.is_file():
-            raise LabOpsError(404, "找不到 AGENT_PROTOCOL.md。")
-        return proto.read_text(encoding="utf-8")
+        fname = "AGENT_PROTOCOL.en.md" if want_en else "AGENT_PROTOCOL.md"
+        proto = c.workspace.root / fname
+        if proto.is_file():
+            return proto.read_text(encoding="utf-8")
+        return AGENT_PROTOCOL_EN_MD if want_en else AGENT_PROTOCOL_MD
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str) -> FileResponse:

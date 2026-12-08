@@ -2,6 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue';
 import { Button as TButton } from 'tdesign-vue-next';
 import { apiRequest } from '@/api/client';
+import { tr, translateBackendMessage, useI18n } from '@/i18n';
 import { useLabOpsStore } from '@/stores/labops';
 import { useTourStore } from '@/tour';
 import type {
@@ -60,6 +61,7 @@ const emit = defineEmits<{
 
 const store = useLabOpsStore();
 const tour = useTourStore();
+const { isEn } = useI18n();
 const busy = ref(false);
 const formError = ref('');
 
@@ -148,15 +150,41 @@ const reportForm = reactive({
   body: '',
 });
 
-const PROTOCOL_ENTRIES: Array<[string, string]> = [
-  ['algos/<算法ID>/drafts/<草稿目录>/', '自动发现，含新版代码和可选的 commit.md'],
-  ['algos/<算法ID>/versions/<版本ID>/', '提交后由系统只读归档代码、前驱、说明与 diff.patch'],
-  ['datasets/', 'README.md、目录树、meta.json 与服务器实际路径'],
-  ['tasks/drafts/', '待人工核对确认的任务 JSON'],
-  ['tasks/auto_inbox/', '自主探索模式下的自动任务入口与回执'],
-  ['runs/<运行ID>/output/', 'output_path 下的 metrics.json 和 result.csv'],
-  ['reports/', '外部 AI 或人工归档的实验分析报告与图表'],
-];
+const protocolEntries = computed<Array<[string, string]>>(() => [
+  [
+    tr('algos/<算法ID>/drafts/<草稿目录>/', 'algos/<algo_id>/drafts/<draft_folder>/'),
+    tr('自动发现，含新版代码和可选的 commit.md', 'Auto-discovered code draft with optional commit.md'),
+  ],
+  [
+    tr('algos/<算法ID>/versions/<版本ID>/', 'algos/<algo_id>/versions/<version_id>/'),
+    tr('提交后由系统只读归档代码、前驱、说明与 diff.patch', 'Read-only archived code, lineage, notes, and diff.patch'),
+  ],
+  [
+    'datasets/',
+    tr('README.md、目录树、meta.json 与服务器实际路径', 'README.md, directory tree, meta.json, and server mount paths'),
+  ],
+  [
+    'tasks/drafts/',
+    tr('待人工核对确认的任务 JSON', 'Task JSON drafts awaiting human review'),
+  ],
+  [
+    'tasks/auto_inbox/',
+    tr('自主探索模式下的自动任务入口与回执', 'Automated task intake and receipts in Autonomous Mode'),
+  ],
+  [
+    tr('runs/<运行ID>/output/', 'runs/<RUN-ID>/output/'),
+    tr('output_path 下的 metrics.json 和 result.csv', 'metrics.json and result.csv written under output_path'),
+  ],
+  [
+    'reports/',
+    tr('外部 AI 或人工归档的实验分析报告与图表', 'Markdown analysis reports and figures archived by AI or researchers'),
+  ],
+]);
+
+const protocolHref = computed(() => {
+  const base = isEn.value ? '/AGENT_PROTOCOL.en.md' : '/AGENT_PROTOCOL.md';
+  return store.isDemo ? `${base}?env=demo` : base;
+});
 
 function buildTaskExample() {
   const algo =
@@ -197,6 +225,7 @@ watch(
     busy.value = false;
     if (!m) return;
 
+    const tagSep = isEn.value ? ', ' : '，';
     if (m.kind === 'mode') {
       modeForm.limit = store.mode.limit;
       modeForm.timeout = store.mode.timeout;
@@ -233,7 +262,7 @@ watch(
       algoCreateForm.id = '';
       algoCreateForm.description = '';
       algoCreateForm.lang = 'Python';
-      algoCreateForm.tags = store.groupRequiredTags.join('，');
+      algoCreateForm.tags = store.groupRequiredTags.join(tagSep);
       algoCreateForm.build = 'cmake -S . -B build && cmake --build build --parallel';
       algoCreateForm.launch = 'python3 main.py {config_path} {output_path}';
       algoCreateForm.createStarterDraft = true;
@@ -241,14 +270,14 @@ watch(
       programForm.name = m.item.name;
       programForm.description = m.item.description;
       programForm.lang = m.item.lang;
-      programForm.tags = m.item.tags.join('，');
+      programForm.tags = m.item.tags.join(tagSep);
       programForm.build = m.item.build;
       programForm.launch = m.item.launch;
     } else if (m.kind === 'datasetEdit') {
       dsForm.name = m.item?.name || '';
       dsForm.type = m.item?.type || '';
       dsForm.size = m.item?.size || '';
-      dsForm.tags = (m.item?.tags || store.groupRequiredTags).join('，');
+      dsForm.tags = (m.item?.tags || store.groupRequiredTags).join(tagSep);
       dsForm.desc = m.item?.desc || '';
       dsForm.tree = m.item?.tree || '';
       dsForm.loading = m.item?.loading || '';
@@ -260,9 +289,12 @@ watch(
     } else if (m.kind === 'reportEdit') {
       reportForm.name = '';
       reportForm.filename = '';
-      reportForm.tags = store.groupRequiredTags.join('，');
+      reportForm.tags = store.groupRequiredTags.join(tagSep);
       reportForm.runs = [];
-      reportForm.body = '## 实验结论摘要\n\n在此记录实验指标对比与分析发现。\n';
+      reportForm.body = tr(
+        '## 实验结论摘要\n\n在此记录实验指标对比与分析发现。\n',
+        '## Executive Summary\n\nDocument metric comparisons and experimental findings here.\n',
+      );
     }
   },
   { immediate: true },
@@ -273,37 +305,45 @@ const dialogTitle = computed(() => {
   if (!m) return '';
   switch (m.kind) {
     case 'tourLauncher':
-      return '演示沙箱与聚光灯产品导览';
+      return tr('演示沙箱与聚光灯产品导览', 'Demo Sandbox & Spotlight Product Tour');
     case 'reject':
-      return '退回草稿';
+      return tr('退回草稿', 'Return Draft');
     case 'mode':
-      return '运行模式控制';
+      return tr('运行模式控制', 'Execution Mode Control');
     case 'task':
-      return m.item ? '核对并提交任务 JSON' : '新建任务 · JSON';
+      return m.item
+        ? tr('核对并提交任务 JSON', 'Verify & Submit Task JSON')
+        : tr('新建任务 · JSON', 'New Task · JSON');
     case 'serverConfig':
-      return '新增服务器';
+      return tr('新增服务器', 'Add Server');
     case 'serverEdit':
-      return `服务器设置 · ${m.item.id}`;
+      return tr(`服务器设置 · ${m.item.id}`, `Server Settings · ${m.item.id}`);
     case 'probeConfig':
-      return '探测频率';
+      return tr('探测频率', 'Probe Interval');
     case 'cancelRun':
-      return m.item.state === '运行中' ? '确认取消运行' : '确认取消排队';
+      return m.item.state === '运行中'
+        ? tr('确认取消运行', 'Confirm Cancel Running Job')
+        : tr('确认取消排队', 'Confirm Cancel Queued Job');
     case 'workspace':
-      return m.item ? '编辑研究组' : '新建研究组';
+      return m.item
+        ? tr('编辑研究组', 'Edit Research Group')
+        : tr('新建研究组', 'New Research Group');
     case 'algoCreate':
-      return '登记新算法';
+      return tr('登记新算法', 'Register New Algorithm');
     case 'program':
-      return '程序与算法配置';
+      return tr('程序与算法配置', 'Program & Build Configuration');
     case 'prepare':
-      return m.item.parent ? '准备版本文件夹' : '放入初始基线草稿';
+      return m.item.parent
+        ? tr('准备版本文件夹', 'Prepare Draft Folder')
+        : tr('放入初始基线草稿', 'Prepare Initial Baseline Draft');
     case 'datasetEdit':
-      return m.item ? '编辑数据集' : '登记数据集';
+      return m.item ? tr('编辑数据集', 'Edit Dataset') : tr('登记数据集', 'Register Dataset');
     case 'reportEdit':
-      return '撰写并归档实验报告';
+      return tr('撰写并归档实验报告', 'Write & Archive Experiment Report');
     case 'confirmDelete':
-      return '确认删除';
+      return tr('确认删除', 'Confirm Deletion');
     case 'protocol':
-      return '工作区协议';
+      return tr('工作区协议', 'Workspace Protocol');
   }
 });
 
@@ -389,9 +429,12 @@ async function submitEnableMode() {
     });
     Object.assign(store.mode, state);
     emit('close');
-    store.notify('自主探索模式已开启');
+    store.notify(tr('自主探索模式已开启', 'Autonomous Exploration Mode enabled'));
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '开启自主探索模式失败。';
+    formError.value =
+      err instanceof Error
+        ? err.message
+        : tr('开启自主探索模式失败。', 'Failed to enable Autonomous Mode.');
   } finally {
     busy.value = false;
   }
@@ -407,9 +450,10 @@ async function switchToReviewMode() {
     Object.assign(store.mode, state);
     emit('close');
     emit('navigate', 'inbox');
-    store.notify(state.last);
+    store.notifyTranslated(state.last);
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '切换模式失败。';
+    formError.value =
+      err instanceof Error ? err.message : tr('切换模式失败。', 'Failed to switch mode.');
   } finally {
     busy.value = false;
   }
@@ -436,9 +480,10 @@ async function triggerSimulateAuto() {
       emit('close');
       emit('navigate', 'inbox');
     }
-    store.notify(res.message);
+    store.notifyTranslated(res.message);
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '模拟执行失败。';
+    formError.value =
+      err instanceof Error ? err.message : tr('模拟执行失败。', 'Simulation failed.');
   } finally {
     busy.value = false;
   }
@@ -450,7 +495,10 @@ function formatTaskJson() {
     taskFeedback.value = '';
   } catch {
     taskValid.value = false;
-    taskFeedback.value = 'JSON 语法无效，请检查引号、括号和逗号。';
+    taskFeedback.value = tr(
+      'JSON 语法无效，请检查引号、括号和逗号。',
+      'Invalid JSON syntax. Check quotes, brackets, and commas.',
+    );
   }
 }
 
@@ -460,7 +508,10 @@ async function validateTaskJson(): Promise<unknown | null> {
     parsed = JSON.parse(taskJson.value);
   } catch {
     taskValid.value = false;
-    taskFeedback.value = 'JSON 语法无效，请检查引号、括号和逗号。';
+    taskFeedback.value = tr(
+      'JSON 语法无效，请检查引号、括号和逗号。',
+      'Invalid JSON syntax. Check quotes, brackets, and commas.',
+    );
     return null;
   }
   try {
@@ -472,11 +523,12 @@ async function validateTaskJson(): Promise<unknown | null> {
       },
     );
     taskValid.value = true;
-    taskFeedback.value = res.message;
+    taskFeedback.value = translateBackendMessage(res.message);
     return parsed;
   } catch (err) {
     taskValid.value = false;
-    taskFeedback.value = err instanceof Error ? err.message : '任务校验未通过。';
+    taskFeedback.value =
+      err instanceof Error ? err.message : tr('任务校验未通过。', 'Task validation failed.');
     return null;
   }
 }
@@ -503,10 +555,16 @@ async function submitTaskToQueue() {
     }
     emit('close');
     emit('navigate', 'runs');
-    store.notify(`已提交 ${res.created.length} 个任务到队列`);
+    store.notify(
+      tr(
+        `已提交 ${res.created.length} 个任务到队列`,
+        `Submitted ${res.created.length} task(s) to queue`,
+      ),
+    );
   } catch (err) {
     taskValid.value = false;
-    taskFeedback.value = err instanceof Error ? err.message : '提交任务失败。';
+    taskFeedback.value =
+      err instanceof Error ? err.message : tr('提交任务失败。', 'Failed to submit tasks.');
   } finally {
     busy.value = false;
   }
@@ -522,9 +580,10 @@ async function confirmRejectDraft() {
     });
     store.inbox = res.items;
     emit('close');
-    store.notify('草稿已退回');
+    store.notify(tr('草稿已退回', 'Draft returned'));
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '退回草稿失败。';
+    formError.value =
+      err instanceof Error ? err.message : tr('退回草稿失败。', 'Failed to return draft.');
   } finally {
     busy.value = false;
   }
@@ -542,9 +601,10 @@ async function confirmCancelRun() {
     store.runs = res.runs;
     store.servers = res.servers;
     emit('close');
-    store.notify(`${runId} 已取消`);
+    store.notify(tr(`${runId} 已取消`, `${runId} cancelled`));
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '取消运行失败。';
+    formError.value =
+      err instanceof Error ? err.message : tr('取消运行失败。', 'Failed to cancel run.');
   } finally {
     busy.value = false;
   }
@@ -566,9 +626,10 @@ async function submitAddServer() {
     store.probeTime = res.probeTime;
     emit('serverCreated', res.server);
     emit('close');
-    store.notify('服务器已添加并触发探测');
+    store.notify(tr('服务器已添加并触发探测', 'Server added and probed'));
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '添加服务器失败。';
+    formError.value =
+      err instanceof Error ? err.message : tr('添加服务器失败。', 'Failed to add server.');
   } finally {
     busy.value = false;
   }
@@ -593,9 +654,12 @@ async function submitEditServer() {
     );
     store.servers = res.servers;
     emit('close');
-    store.notify('服务器配置已更新');
+    store.notify(tr('服务器配置已更新', 'Server configuration updated'));
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '更新服务器配置失败。';
+    formError.value =
+      err instanceof Error
+        ? err.message
+        : tr('更新服务器配置失败。', 'Failed to update server settings.');
   } finally {
     busy.value = false;
   }
@@ -611,9 +675,12 @@ async function submitProbeInterval() {
     });
     store.probeInterval = res.probeInterval;
     emit('close');
-    store.notify('探测频率已保存');
+    store.notify(tr('探测频率已保存', 'Probe interval saved'));
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '保存探测频率失败。';
+    formError.value =
+      err instanceof Error
+        ? err.message
+        : tr('保存探测频率失败。', 'Failed to save probe interval.');
   } finally {
     busy.value = false;
   }
@@ -646,9 +713,16 @@ async function submitWorkspace() {
     store.workspaces = res.workspaces;
     store.tags = res.tags;
     emit('close');
-    store.notify(existing ? '研究组已更新' : '研究组已创建，可在顶部选择');
+    store.notify(
+      existing
+        ? tr('研究组已更新', 'Research group updated')
+        : tr('研究组已创建，可在顶部选择', 'Research group created and ready in top filter'),
+    );
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '保存研究组失败。';
+    formError.value =
+      err instanceof Error
+        ? err.message
+        : tr('保存研究组失败。', 'Failed to save research group.');
   } finally {
     busy.value = false;
   }
@@ -685,11 +759,15 @@ async function submitCreateAlgorithm() {
     emit('close');
     store.notify(
       algoCreateForm.createStarterDraft
-        ? `已登记 ${res.algorithm.name} 并生成初始代码草稿，可前往收件箱归档`
-        : `算法 ${res.algorithm.name} 已登记`,
+        ? tr(
+            `已登记 ${res.algorithm.name} 并生成初始代码草稿，可前往收件箱归档`,
+            `Registered ${res.algorithm.name} with starter draft; head to Review Inbox to archive`,
+          )
+        : tr(`算法 ${res.algorithm.name} 已登记`, `Algorithm ${res.algorithm.name} registered`),
     );
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '登记算法失败。';
+    formError.value =
+      err instanceof Error ? err.message : tr('登记算法失败。', 'Failed to register algorithm.');
   } finally {
     busy.value = false;
   }
@@ -721,9 +799,12 @@ async function submitProgramConfig() {
     store.workspaces = res.workspaces;
     store.tags = res.tags;
     emit('close');
-    store.notify('程序配置已保存');
+    store.notify(tr('程序配置已保存', 'Program configuration saved'));
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '保存程序配置失败。';
+    formError.value =
+      err instanceof Error
+        ? err.message
+        : tr('保存程序配置失败。', 'Failed to save program configuration.');
   } finally {
     busy.value = false;
   }
@@ -749,7 +830,7 @@ async function submitDataset() {
   try {
     parsedPaths = JSON.parse(dsForm.pathsText || '{}');
   } catch {
-    formError.value = '服务器路径的 JSON 语法无效。';
+    formError.value = tr('服务器路径的 JSON 语法无效。', 'Invalid JSON syntax in server paths.');
     busy.value = false;
     return;
   }
@@ -777,9 +858,12 @@ async function submitDataset() {
     store.workspaces = res.workspaces;
     store.tags = res.tags;
     emit('close');
-    store.notify(existing ? '数据集已更新' : '数据集已登记');
+    store.notify(
+      existing ? tr('数据集已更新', 'Dataset updated') : tr('数据集已登记', 'Dataset registered'),
+    );
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '保存数据集失败。';
+    formError.value =
+      err instanceof Error ? err.message : tr('保存数据集失败。', 'Failed to save dataset.');
   } finally {
     busy.value = false;
   }
@@ -809,9 +893,10 @@ async function submitReport() {
     store.tags = res.tags;
     emit('close');
     emit('navigate', `reports/${encodeURIComponent(res.report.path)}`);
-    store.notify('实验报告已归档');
+    store.notify(tr('实验报告已归档', 'Experiment report archived'));
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '保存报告失败。';
+    formError.value =
+      err instanceof Error ? err.message : tr('保存报告失败。', 'Failed to save report.');
   } finally {
     busy.value = false;
   }
@@ -822,17 +907,35 @@ const deleteDescription = computed(() => {
   const p = props.modal.payload;
   switch (p.target) {
     case 'workspace':
-      return `确定删除研究组「${p.item.name}」？这不会删除算法或数据集物理文件。`;
+      return tr(
+        `确定删除研究组「${p.item.name}」？这不会删除算法或数据集物理文件。`,
+        `Delete research group "${p.item.name}"? Physical algorithm and dataset files will not be deleted.`,
+      );
     case 'server':
-      return `确定移除服务器「${p.item.id}」及其保存的基准测试数据？`;
+      return tr(
+        `确定移除服务器「${p.item.id}」及其保存的基准测试数据？`,
+        `Remove server "${p.item.id}" and its saved benchmark records?`,
+      );
     case 'algorithm':
-      return `确定删除算法「${p.item.name}」及其在工作区 algos/${p.item.id}/ 下的全部草稿与历史版本？`;
+      return tr(
+        `确定删除算法「${p.item.name}」及其在工作区 algos/${p.item.id}/ 下的全部草稿与历史版本？`,
+        `Delete algorithm "${p.item.name}" along with all drafts and archived versions under algos/${p.item.id}/?`,
+      );
     case 'dataset':
-      return `确定删除数据集「${p.item.name}」及其在工作区 datasets/${p.item.id}/ 下的登记文件？`;
+      return tr(
+        `确定删除数据集「${p.item.name}」及其在工作区 datasets/${p.item.id}/ 下的登记文件？`,
+        `Delete dataset "${p.item.name}" and its registry files under datasets/${p.item.id}/?`,
+      );
     case 'run':
-      return `确定删除运行记录「${p.item.id}」及其在 runs/${p.item.id}/ 下的本地归档产物？`;
+      return tr(
+        `确定删除运行记录「${p.item.id}」及其在 runs/${p.item.id}/ 下的本地归档产物？`,
+        `Delete run record "${p.item.id}" and its local output archive under runs/${p.item.id}/?`,
+      );
     case 'report':
-      return `确定删除实验报告「${p.item.name}」(${p.item.path})？`;
+      return tr(
+        `确定删除实验报告「${p.item.name}」(${p.item.path})？`,
+        `Delete experiment report "${p.item.name}" (${p.item.path})?`,
+      );
   }
 });
 
@@ -852,7 +955,7 @@ async function executeConfirmDelete() {
       store.activeGroup = res.activeGroup;
       store.tags = res.tags;
       emit('close');
-      store.notify('研究组已删除');
+      store.notify(tr('研究组已删除', 'Research group deleted'));
     } else if (p.target === 'server') {
       const res = await apiRequest<{
         servers: ServerItem[];
@@ -861,7 +964,7 @@ async function executeConfirmDelete() {
       store.servers = res.servers;
       store.datasets = res.datasets;
       emit('close');
-      store.notify(`服务器 ${p.item.id} 已移除`);
+      store.notify(tr(`服务器 ${p.item.id} 已移除`, `Server ${p.item.id} removed`));
     } else if (p.target === 'algorithm') {
       const res = await apiRequest<{
         algorithms: AlgorithmItem[];
@@ -875,7 +978,7 @@ async function executeConfirmDelete() {
       store.tags = res.tags;
       emit('close');
       emit('navigate', 'algorithms');
-      store.notify(`算法 ${p.item.name} 已删除`);
+      store.notify(tr(`算法 ${p.item.name} 已删除`, `Algorithm ${p.item.name} deleted`));
     } else if (p.target === 'dataset') {
       const res = await apiRequest<{
         datasets: DatasetItem[];
@@ -887,7 +990,7 @@ async function executeConfirmDelete() {
       store.tags = res.tags;
       emit('close');
       emit('navigate', 'datasets');
-      store.notify(`数据集 ${p.item.name} 已删除`);
+      store.notify(tr(`数据集 ${p.item.name} 已删除`, `Dataset ${p.item.name} deleted`));
     } else if (p.target === 'run') {
       const res = await apiRequest<{ runs: RunRecord[] }>(
         `/runs/${encodeURIComponent(p.item.id)}`,
@@ -895,7 +998,7 @@ async function executeConfirmDelete() {
       );
       store.runs = res.runs;
       emit('close');
-      store.notify(`运行记录 ${p.item.id} 已删除`);
+      store.notify(tr(`运行记录 ${p.item.id} 已删除`, `Run record ${p.item.id} deleted`));
     } else if (p.target === 'report') {
       const res = await apiRequest<{
         reports: ReportItem[];
@@ -910,10 +1013,11 @@ async function executeConfirmDelete() {
       store.tags = res.tags;
       emit('close');
       emit('navigate', 'reports');
-      store.notify('报告已删除');
+      store.notify(tr('报告已删除', 'Report deleted'));
     }
   } catch (err) {
-    formError.value = err instanceof Error ? err.message : '删除操作失败。';
+    formError.value =
+      err instanceof Error ? err.message : tr('删除操作失败。', 'Deletion failed.');
   } finally {
     busy.value = false;
   }
@@ -931,9 +1035,18 @@ async function executeConfirmDelete() {
     <!-- 演示沙箱与聚光灯导览启动器 -->
     <template v-if="modal.kind === 'tourLauncher'">
       <p class="modal-description">
-        当前工作区：<code>{{ store.workspaceLabel }}</code>（{{
-          store.isDemo ? '独立模拟沙箱，不修改正式环境' : '正式环境，无内置模拟数据'
-        }}）。选择任一导览剧本即可启动聚光灯交互式指引：
+        {{ tr('当前工作区：', 'Active workspace: ') }}<code>{{ store.workspaceLabel }}</code>
+        ({{
+          store.isDemo
+            ? tr('独立模拟沙箱，不修改正式环境', 'Isolated demo sandbox, zero impact on production')
+            : tr('正式环境，无内置模拟数据', 'Production workspace, zero built-in mock data')
+        }}).
+        {{
+          tr(
+            '选择任一导览剧本即可启动聚光灯交互式指引：',
+            'Select a scenario below to launch an interactive Spotlight Tour:',
+          )
+        }}
       </p>
       <div class="scenario-list">
         <button
@@ -945,28 +1058,35 @@ async function executeConfirmDelete() {
         >
           <div class="scenario-card-head">
             <strong>{{ sc.name }}</strong>
-            <span class="mini-tag">{{ sc.steps.length }} 步 · {{ sc.requiresDemo ? '演示沙箱' : '正式工作区' }}</span>
+            <span class="mini-tag">
+              {{
+                tr(
+                  `${sc.steps.length} 步 · ${sc.requiresDemo ? '演示沙箱' : '正式工作区'}`,
+                  `${sc.steps.length} steps · ${sc.requiresDemo ? 'Demo Sandbox' : 'Production'}`,
+                )
+              }}
+            </span>
           </div>
           <p>{{ sc.summary }}</p>
         </button>
       </div>
       <div class="modal-actions">
-        <TButton variant="outline" @click="emit('close')">关闭</TButton>
+        <TButton variant="outline" @click="emit('close')">{{ tr('关闭', 'Close') }}</TButton>
         <TButton
           v-if="!store.isDemo"
           variant="outline"
           theme="primary"
           :loading="busy"
           @click="enterDemoOnly"
-        >仅切入演示数据沙箱</TButton>
+        >{{ tr('仅切入演示数据沙箱', 'Enter Demo Sandbox Only') }}</TButton>
         <template v-else>
           <TButton
             variant="outline"
             :loading="store.switchingEnv"
             @click="store.resetDemoSandbox()"
-          >重置演示数据</TButton>
+          >{{ tr('重置演示数据', 'Reset Demo Data') }}</TButton>
           <TButton theme="primary" :loading="busy" @click="exitDemoOnly">
-            退出沙箱回到正式环境
+            {{ tr('退出沙箱回到正式环境', 'Exit Sandbox to Production') }}
           </TButton>
         </template>
       </div>
@@ -977,33 +1097,50 @@ async function executeConfirmDelete() {
       <p class="modal-description">{{ deleteDescription }}</p>
       <p v-if="formError" class="error-message" role="alert">{{ formError }}</p>
       <div class="modal-actions">
-        <TButton variant="outline" @click="emit('close')">取消</TButton>
-        <TButton theme="danger" :loading="busy" @click="executeConfirmDelete">确认删除</TButton>
+        <TButton variant="outline" @click="emit('close')">{{ tr('取消', 'Cancel') }}</TButton>
+        <TButton theme="danger" :loading="busy" @click="executeConfirmDelete">
+          {{ tr('确认删除', 'Delete') }}
+        </TButton>
       </div>
     </template>
 
     <!-- 退回草稿 -->
     <template v-else-if="modal.kind === 'reject'">
       <p class="modal-description">
-        退回「{{ modal.item.title }}」，从待审阅列表移除（该目录快照再次发生文件修改后会自动重新入箱）。
+        {{
+          tr(
+            `退回「${modal.item.title}」，从待审阅列表移除（该目录快照再次发生文件修改后会自动重新入箱）。`,
+            `Return "${modal.item.title}" and hide it from the Review Inbox (it will reappear automatically if files change again).`,
+          )
+        }}
       </p>
       <p v-if="formError" class="error-message" role="alert">{{ formError }}</p>
       <div class="modal-actions">
-        <TButton variant="outline" @click="emit('close')">取消</TButton>
-        <TButton theme="danger" :loading="busy" @click="confirmRejectDraft">确认退回</TButton>
+        <TButton variant="outline" @click="emit('close')">{{ tr('取消', 'Cancel') }}</TButton>
+        <TButton theme="danger" :loading="busy" @click="confirmRejectDraft">
+          {{ tr('确认退回', 'Confirm Return') }}
+        </TButton>
       </div>
     </template>
 
     <!-- 运行模式控制 -->
     <template v-else-if="modal.kind === 'mode'">
       <p class="modal-description">
-        当前为 <strong>{{ store.mode.active ? '自主探索模式' : '审阅模式' }}</strong>。自主模式从
-        <code>tasks/auto_inbox/</code> 接收任务，校验白名单后可自动冻结草稿版本并排队执行。
+        <template v-if="!isEn">
+          当前为 <strong>{{ store.mode.active ? '自主探索模式' : '审阅模式' }}</strong>。自主模式从
+          <code>tasks/auto_inbox/</code> 接收任务，校验白名单后可自动冻结草稿版本并排队执行。
+        </template>
+        <template v-else>
+          Current mode:
+          <strong>{{ store.mode.active ? 'Autonomous Exploration Mode' : 'Review Mode' }}</strong>.
+          Autonomous mode consumes <code>tasks/auto_inbox/</code>, validates whitelists, freezes
+          auto versions, and enqueues runs automatically.
+        </template>
       </p>
       <form class="form-stack" @submit.prevent="submitEnableMode">
         <div class="form-grid">
           <label>
-            最大自动提交次数
+            {{ tr('最大自动提交次数', 'Max Auto-Submissions') }}
             <input
               v-model.number="modeForm.limit"
               type="number"
@@ -1013,7 +1150,7 @@ async function executeConfirmDelete() {
             />
           </label>
           <label>
-            单任务超时上限（分钟）
+            {{ tr('单任务超时上限（分钟）', 'Per-Task Timeout Limit (min)') }}
             <input
               v-model.number="modeForm.timeout"
               type="number"
@@ -1025,9 +1162,14 @@ async function executeConfirmDelete() {
         </div>
 
         <fieldset class="whitelist">
-          <legend>允许使用的服务器与资源</legend>
+          <legend>{{ tr('允许使用的服务器与资源', 'Allowed Servers & Hardware Whitelist') }}</legend>
           <p v-if="!modeServers.length" class="subtle">
-            当前没有在线服务器，请先在「服务器管理」添加并探测在线节点。
+            {{
+              tr(
+                '当前没有在线服务器，请先在「服务器管理」添加并探测在线节点。',
+                'No online servers found. Add and probe an online host under "Servers" first.',
+              )
+            }}
           </p>
           <div v-for="srv in modeServers" :key="srv.id" class="whitelist-row">
             <div class="whitelist-server-line">
@@ -1044,7 +1186,7 @@ async function executeConfirmDelete() {
                 <label v-for="res in srv.resources" :key="res.kind">
                   <input
                     type="checkbox"
-                    :aria-label="`${srv.id} 全选 ${res.label}`"
+                    :aria-label="tr(`${srv.id} 全选 ${res.label}`, `${srv.id} select all ${res.label}`)"
                     :checked="res.all"
                     :indeterminate.prop="res.partial"
                     :disabled="store.mode.active || !res.keys.length"
@@ -1056,7 +1198,7 @@ async function executeConfirmDelete() {
                       )
                     "
                   />
-                  全选 {{ res.label }}
+                  {{ tr(`全选 ${res.label}`, `All ${res.label}`) }}
                 </label>
               </div>
             </div>
@@ -1067,7 +1209,7 @@ async function executeConfirmDelete() {
                   v-if="res.keys.length"
                   class="resource-checks"
                   role="group"
-                  :aria-label="`${srv.id} ${res.label} 白名单`"
+                  :aria-label="tr(`${srv.id} ${res.label} 白名单`, `${srv.id} ${res.label} whitelist`)"
                 >
                   <label v-for="(key, idx) in res.keys" :key="key">
                     <input
@@ -1087,15 +1229,20 @@ async function executeConfirmDelete() {
         <template v-if="store.mode.active">
           <div class="info-box">
             <LabIcon name="bolt" />
-            已自动提交 {{ store.mode.submitted }} / {{ store.mode.limit }} 次 · 监听
+            {{
+              tr(
+                `已自动提交 ${store.mode.submitted} / ${store.mode.limit} 次 · 监听 `,
+                `Auto-submitted ${store.mode.submitted} / ${store.mode.limit} · Watching `,
+              )
+            }}
             <code>{{ store.workspaceLabel }}tasks/auto_inbox/</code>
           </div>
           <label v-if="store.isDemo">
-            演示沙箱熔断与入队演练
+            {{ tr('演示沙箱熔断与入队演练', 'Demo Sandbox Circuit-Breaker Drill') }}
             <select v-model="autoScenario">
-              <option value="normal">接收有效任务</option>
-              <option value="timeout">单任务超时</option>
-              <option value="blocked">请求白名单外资源</option>
+              <option value="normal">{{ tr('接收有效任务', 'Receive Valid Task') }}</option>
+              <option value="timeout">{{ tr('单任务超时', 'Single-Task Timeout') }}</option>
+              <option value="blocked">{{ tr('请求白名单外资源', 'Out-of-Whitelist Resource Request') }}</option>
             </select>
           </label>
         </template>
@@ -1103,7 +1250,7 @@ async function executeConfirmDelete() {
         <p v-if="formError" class="error-message" role="alert">{{ formError }}</p>
 
         <div class="modal-actions">
-          <TButton variant="outline" @click="emit('close')">关闭</TButton>
+          <TButton variant="outline" @click="emit('close')">{{ tr('关闭', 'Close') }}</TButton>
           <template v-if="store.mode.active">
             <TButton
               v-if="store.isDemo"
@@ -1111,9 +1258,9 @@ async function executeConfirmDelete() {
               theme="primary"
               :loading="busy"
               @click="triggerSimulateAuto"
-            >模拟接收任务</TButton>
+            >{{ tr('模拟接收任务', 'Simulate Task Intake') }}</TButton>
             <TButton theme="primary" :loading="busy" @click="switchToReviewMode">
-              切回审阅模式
+              {{ tr('切回审阅模式', 'Switch to Review Mode') }}
             </TButton>
           </template>
           <TButton
@@ -1122,7 +1269,7 @@ async function executeConfirmDelete() {
             type="submit"
             :disabled="!modeServers.length"
             :loading="busy"
-          >开启自主探索</TButton>
+          >{{ tr('开启自主探索', 'Enable Autonomous Mode') }}</TButton>
         </div>
       </form>
     </template>
@@ -1131,7 +1278,7 @@ async function executeConfirmDelete() {
     <template v-else-if="modal.kind === 'task'">
       <form class="form-stack" @submit.prevent="submitTaskToQueue">
         <label>
-          任务 JSON
+          {{ tr('任务 JSON', 'Task JSON') }}
           <TaskJsonEditor
             :model-value="taskJson"
             @update:model-value="
@@ -1141,8 +1288,15 @@ async function executeConfirmDelete() {
           />
         </label>
         <p class="subtle">
-          单个对象提交一次运行，数组逐项提交。每次运行的 <code>dataset_name</code> 是单个名称。
-          <code>numa_count</code> 指定独占节点数，可用 <code>numa_ids</code> 指定同样数量的节点编号。
+          <template v-if="!isEn">
+            单个对象提交一次运行，数组逐项提交。每次运行的 <code>dataset_name</code> 是单个名称。
+            <code>numa_count</code> 指定独占节点数，可用 <code>numa_ids</code> 指定同样数量的节点编号。
+          </template>
+          <template v-else>
+            A single object submits one run; an array submits a batch sweep.
+            <code>dataset_name</code> specifies one dataset per run; <code>numa_count</code> sets
+            exclusive NUMA nodes (0 = shared CPU), optionally pinned via <code>numa_ids</code>.
+          </template>
         </p>
         <p
           v-if="taskFeedback"
@@ -1150,10 +1304,16 @@ async function executeConfirmDelete() {
           role="status"
         >{{ taskFeedback }}</p>
         <div class="modal-actions">
-          <TButton variant="outline" @click="emit('close')">取消</TButton>
-          <TButton variant="outline" @click="formatTaskJson">格式化 JSON</TButton>
-          <TButton variant="outline" :loading="busy" @click="validateTaskJson">校验 JSON</TButton>
-          <TButton theme="primary" type="submit" :loading="busy">提交到队列</TButton>
+          <TButton variant="outline" @click="emit('close')">{{ tr('取消', 'Cancel') }}</TButton>
+          <TButton variant="outline" @click="formatTaskJson">
+            {{ tr('格式化 JSON', 'Format JSON') }}
+          </TButton>
+          <TButton variant="outline" :loading="busy" @click="validateTaskJson">
+            {{ tr('校验 JSON', 'Validate JSON') }}
+          </TButton>
+          <TButton theme="primary" type="submit" :loading="busy">
+            {{ tr('提交到队列', 'Submit to Queue') }}
+          </TButton>
         </div>
       </form>
     </template>
@@ -1164,36 +1324,47 @@ async function executeConfirmDelete() {
         <p class="modal-description">
           {{
             modal.item.parent
-              ? '在 drafts/ 下新建工作目录，把基线代码复制进去修改。保存文件后，系统会自动扫描并进入待审阅收件箱。'
-              : '此算法尚无归档版本。请在 drafts/ 下新建子目录放入初始代码文件，保存后到收件箱选择「无前驱（初始基线）」归档。'
+              ? tr(
+                  '在 drafts/ 下新建工作目录，把基线代码复制进去修改。保存文件后，系统会自动扫描并进入待审阅收件箱。',
+                  'Create a new folder under drafts/ and copy the baseline source files there to edit. Saved files are scanned into the Review Inbox automatically.',
+                )
+              : tr(
+                  '此算法尚无归档版本。请在 drafts/ 下新建子目录放入初始代码文件，保存后到收件箱选择「无前驱（初始基线）」归档。',
+                  'This algorithm has no archived versions yet. Place your initial source files in a subfolder under drafts/, then archive them in the Inbox as "No Parent (Initial Baseline)".',
+                )
           }}
         </p>
         <dl>
           <div v-if="modal.item.parent">
-            <dt>复制来源</dt>
+            <dt>{{ tr('复制来源', 'Copy From') }}</dt>
             <dd>
               <code>{{ store.workspaceLabel }}{{ modal.item.algorithm.path }}versions/{{ modal.item.parent.id }}/</code>
             </dd>
           </div>
           <div>
-            <dt>草稿目录</dt>
+            <dt>{{ tr('草稿目录', 'Draft Folder') }}</dt>
             <dd>
-              <code>{{ store.workspaceLabel }}{{ modal.item.algorithm.path }}drafts/&lt;草稿目录&gt;/</code>
+              <code>{{ store.workspaceLabel }}{{ modal.item.algorithm.path }}drafts/{{ tr('<草稿目录>', '<draft_folder>') }}/</code>
             </dd>
           </div>
         </dl>
         <p class="subtle">
-          提交说明可在页面填写，也可提前写在草稿目录下的 <code>commit.md</code>。
+          <template v-if="!isEn">
+            提交说明可在页面填写，也可提前写在草稿目录下的 <code>commit.md</code>。
+          </template>
+          <template v-else>
+            You can write commit notes in the web form or pre-populate <code>commit.md</code> inside the draft folder.
+          </template>
         </p>
         <div class="modal-actions">
-          <TButton variant="outline" @click="emit('close')">关闭</TButton>
+          <TButton variant="outline" @click="emit('close')">{{ tr('关闭', 'Close') }}</TButton>
           <TButton
             theme="primary"
             @click="
               emit('close');
               emit('navigate', 'inbox');
             "
-          >打开收件箱</TButton>
+          >{{ tr('打开收件箱', 'Open Inbox') }}</TButton>
         </div>
       </div>
     </template>
@@ -1201,19 +1372,31 @@ async function executeConfirmDelete() {
     <!-- 新增服务器 -->
     <template v-else-if="modal.kind === 'serverConfig'">
       <form class="form-stack" @submit.prevent="submitAddServer">
-        <p class="modal-description">使用本机 <code>~/.ssh/config</code> 中的 Host 别名。</p>
+        <p class="modal-description">
+          <template v-if="!isEn">使用本机 <code>~/.ssh/config</code> 中的 Host 别名。</template>
+          <template v-else>Use a Host alias configured in your local <code>~/.ssh/config</code>.</template>
+        </p>
         <label>
-          SSH Host 别名
-          <input v-model.trim="serverAlias" placeholder="例如 gpu-h100-05" required />
+          {{ tr('SSH Host 别名', 'SSH Host Alias') }}
+          <input
+            v-model.trim="serverAlias"
+            :placeholder="tr('例如 gpu-h100-05', 'e.g. gpu-h100-05')"
+            required
+          />
         </label>
         <label>
-          节点说明（选填）
-          <input v-model.trim="serverTitle" placeholder="例如 8×H100 主力训练节点" />
+          {{ tr('节点说明（选填）', 'Node Description (optional)') }}
+          <input
+            v-model.trim="serverTitle"
+            :placeholder="tr('例如 8×H100 主力训练节点', 'e.g. 8×H100 primary compute node')"
+          />
         </label>
         <p v-if="formError" class="error-message" role="alert">{{ formError }}</p>
         <div class="modal-actions">
-          <TButton variant="outline" @click="emit('close')">取消</TButton>
-          <TButton theme="primary" type="submit" :loading="busy">添加服务器</TButton>
+          <TButton variant="outline" @click="emit('close')">{{ tr('取消', 'Cancel') }}</TButton>
+          <TButton theme="primary" type="submit" :loading="busy">
+            {{ tr('添加服务器', 'Add Server') }}
+          </TButton>
         </div>
       </form>
     </template>
@@ -1222,12 +1405,12 @@ async function executeConfirmDelete() {
     <template v-else-if="modal.kind === 'serverEdit'">
       <form class="form-stack" @submit.prevent="submitEditServer">
         <label>
-          节点说明
+          {{ tr('节点说明', 'Node Description') }}
           <input v-model.trim="serverEditForm.title" required />
         </label>
         <div class="form-grid">
           <label>
-            NUMA 空闲 CPU 阈值 (%)
+            {{ tr('NUMA 空闲 CPU 阈值 (%)', 'NUMA Idle CPU Threshold (%)') }}
             <input
               v-model.number="serverEditForm.cpuThreshold"
               type="number"
@@ -1237,7 +1420,7 @@ async function executeConfirmDelete() {
             />
           </label>
           <label>
-            GPU 空闲利用率阈值 (%)
+            {{ tr('GPU 空闲利用率阈值 (%)', 'GPU Idle Utilization Threshold (%)') }}
             <input
               v-model.number="serverEditForm.gpuThreshold"
               type="number"
@@ -1247,11 +1430,20 @@ async function executeConfirmDelete() {
             />
           </label>
         </div>
-        <p class="subtle">低于阈值的无占用设备才会被调度器视为可分配空闲资源。</p>
+        <p class="subtle">
+          {{
+            tr(
+              '低于阈值的无占用设备才会被调度器视为可分配空闲资源。',
+              'Only unoccupied devices below these live utilization thresholds are treated as schedulable.',
+            )
+          }}
+        </p>
         <p v-if="formError" class="error-message" role="alert">{{ formError }}</p>
         <div class="modal-actions">
-          <TButton variant="outline" @click="emit('close')">取消</TButton>
-          <TButton theme="primary" type="submit" :loading="busy">保存设置</TButton>
+          <TButton variant="outline" @click="emit('close')">{{ tr('取消', 'Cancel') }}</TButton>
+          <TButton theme="primary" type="submit" :loading="busy">
+            {{ tr('保存设置', 'Save Settings') }}
+          </TButton>
         </div>
       </form>
     </template>
@@ -1260,13 +1452,15 @@ async function executeConfirmDelete() {
     <template v-else-if="modal.kind === 'probeConfig'">
       <form class="form-stack" @submit.prevent="submitProbeInterval">
         <label>
-          探测周期（秒）
+          {{ tr('探测周期（秒）', 'Probe Interval (seconds)') }}
           <input v-model.number="probeIntervalInput" type="number" min="5" required />
         </label>
         <p v-if="formError" class="error-message" role="alert">{{ formError }}</p>
         <div class="modal-actions">
-          <TButton variant="outline" @click="emit('close')">取消</TButton>
-          <TButton theme="primary" type="submit" :loading="busy">保存频率</TButton>
+          <TButton variant="outline" @click="emit('close')">{{ tr('取消', 'Cancel') }}</TButton>
+          <TButton theme="primary" type="submit" :loading="busy">
+            {{ tr('保存频率', 'Save Interval') }}
+          </TButton>
         </div>
       </form>
     </template>
@@ -1274,16 +1468,30 @@ async function executeConfirmDelete() {
     <!-- 确认取消运行/排队 -->
     <template v-else-if="modal.kind === 'cancelRun'">
       <p class="modal-description">
-        确定取消 <strong class="mono">{{ modal.item.id }}</strong> 的{{
-          modal.item.state === '运行中'
-            ? '运行？远端进程组与已分配资源将被释放。'
-            : '排队？此任务将移出待调度列表。'
-        }}
+        <template v-if="!isEn">
+          确定取消 <strong class="mono">{{ modal.item.id }}</strong> 的{{
+            modal.item.state === '运行中'
+              ? '运行？远端进程组确认退出后已分配资源将被释放。'
+              : '排队？此任务将移出待调度列表。'
+          }}
+        </template>
+        <template v-else>
+          Cancel <strong class="mono">{{ modal.item.id }}</strong>?
+          {{
+            modal.item.state === '运行中'
+              ? 'The remote process group will be terminated and resources released once exit is confirmed.'
+              : 'This task will be removed from the pending queue.'
+          }}
+        </template>
       </p>
       <p v-if="formError" class="error-message" role="alert">{{ formError }}</p>
       <div class="modal-actions">
-        <TButton variant="outline" @click="emit('close')">保留任务</TButton>
-        <TButton theme="danger" :loading="busy" @click="confirmCancelRun">确认取消</TButton>
+        <TButton variant="outline" @click="emit('close')">
+          {{ tr('保留任务', 'Keep Task') }}
+        </TButton>
+        <TButton theme="danger" :loading="busy" @click="confirmCancelRun">
+          {{ tr('确认取消', 'Confirm Cancel') }}
+        </TButton>
       </div>
     </template>
 
@@ -1291,35 +1499,55 @@ async function executeConfirmDelete() {
     <template v-else-if="modal.kind === 'workspace'">
       <form class="form-stack" @submit.prevent="submitWorkspace">
         <label>
-          研究组名称
-          <input v-model.trim="wsForm.name" placeholder="例如 向量近似检索" required />
+          {{ tr('研究组名称', 'Research Group Name') }}
+          <input
+            v-model.trim="wsForm.name"
+            :placeholder="tr('例如 向量近似检索', 'e.g. Vector ANN Search')"
+            required
+          />
         </label>
         <fieldset class="whitelist">
-          <legend>必需标签</legend>
+          <legend>{{ tr('必需标签', 'Required Tags') }}</legend>
           <div v-if="store.tags.length" class="workspace-tag-picker">
             <label v-for="tag in store.tags" :key="tag">
               <input v-model="wsForm.tags" type="checkbox" :value="tag" />
               {{ tag }}
             </label>
           </div>
-          <p v-else class="subtle">当前尚无历史标签，请在下方输入并添加新标签。</p>
+          <p v-else class="subtle">
+            {{
+              tr(
+                '当前尚无历史标签，请在下方输入并添加新标签。',
+                'No existing tags yet. Type a new tag below and click Add Tag.',
+              )
+            }}
+          </p>
           <div class="button-row" style="margin-top: 6px">
             <input
               v-model.trim="wsForm.customTag"
-              placeholder="输入新标签名称后点击添加"
+              :placeholder="tr('输入新标签名称后点击添加', 'Enter a new tag name')"
               style="max-width: 220px"
               @keydown.enter.prevent="addCustomTagToWorkspace"
             />
             <TButton size="small" variant="outline" @click="addCustomTagToWorkspace">
-              添加标签
+              {{ tr('添加标签', 'Add Tag') }}
             </TButton>
           </div>
         </fieldset>
-        <p class="subtle">仅显示同时包含所选全部标签的算法和数据集。</p>
+        <p class="subtle">
+          {{
+            tr(
+              '仅显示同时包含所选全部标签的算法和数据集。',
+              'Only algorithms and datasets containing all selected tags will be shown.',
+            )
+          }}
+        </p>
         <p v-if="formError" class="error-message" role="alert">{{ formError }}</p>
         <div class="modal-actions">
-          <TButton variant="outline" @click="emit('close')">取消</TButton>
-          <TButton theme="primary" type="submit" :loading="busy">保存研究组</TButton>
+          <TButton variant="outline" @click="emit('close')">{{ tr('取消', 'Cancel') }}</TButton>
+          <TButton theme="primary" type="submit" :loading="busy">
+            {{ tr('保存研究组', 'Save Group') }}
+          </TButton>
         </div>
       </form>
     </template>
@@ -1329,50 +1557,74 @@ async function executeConfirmDelete() {
       <form class="form-stack" @submit.prevent="submitCreateAlgorithm">
         <div class="form-grid">
           <label>
-            算法名称
-            <input v-model.trim="algoCreateForm.name" placeholder="例如 Vector HNSW" required />
+            {{ tr('算法名称', 'Algorithm Name') }}
+            <input
+              v-model.trim="algoCreateForm.name"
+              :placeholder="tr('例如 Vector HNSW', 'e.g. Vector HNSW')"
+              required
+            />
           </label>
           <label>
-            目录标识（选填）
-            <input v-model.trim="algoCreateForm.id" placeholder="例如 vector-hnsw（留空自动生成）" />
+            {{ tr('目录标识（选填）', 'Directory Slug (optional)') }}
+            <input
+              v-model.trim="algoCreateForm.id"
+              :placeholder="tr('例如 vector-hnsw（留空自动生成）', 'e.g. vector-hnsw (auto-generated if empty)')"
+            />
           </label>
           <label>
-            运行语言
+            {{ tr('运行语言', 'Language') }}
             <select v-model="algoCreateForm.lang">
               <option value="Python">Python</option>
               <option value="C++">C++</option>
             </select>
           </label>
           <label>
-            研究组标签（逗号分隔）
-            <input v-model="algoCreateForm.tags" placeholder="例如 向量检索, 可复现基准" />
+            {{ tr('研究组标签（逗号分隔）', 'Group Tags (comma-separated)') }}
+            <input
+              v-model="algoCreateForm.tags"
+              :placeholder="tr('例如 向量检索, 可复现基准', 'e.g. vector-search, benchmark')"
+            />
           </label>
         </div>
         <label>
-          用途与实验说明
+          {{ tr('用途与实验说明', 'Description') }}
           <textarea
             v-model.trim="algoCreateForm.description"
             rows="2"
-            placeholder="简述算法研究目标与观测指标。"
+            :placeholder="tr('简述算法研究目标与观测指标。', 'Briefly describe research goals and target metrics.')"
           />
         </label>
         <label v-if="algoCreateForm.lang === 'C++'">
-          编译命令
+          {{ tr('编译命令', 'Build Command') }}
           <input v-model="algoCreateForm.build" required />
         </label>
         <label>
-          启动模板
+          {{ tr('启动模板', 'Launch Template') }}
           <input v-model="algoCreateForm.launch" required />
         </label>
-        <p class="subtle">模板必须包含 <code>{config_path}</code> 和 <code>{output_path}</code>。</p>
+        <p class="subtle">
+          <template v-if="!isEn">
+            模板必须包含 <code>{config_path}</code> 和 <code>{output_path}</code>。
+          </template>
+          <template v-else>
+            Must include both <code>{config_path}</code> and <code>{output_path}</code> placeholders.
+          </template>
+        </p>
         <label style="display: flex; align-items: center; gap: 6px; font-weight: 450">
           <input v-model="algoCreateForm.createStarterDraft" type="checkbox" />
-          同时在 <code>drafts/initial/</code> 生成可运行的初始代码草稿骨架（推荐新项目勾选）
+          <span v-if="!isEn">
+            同时在 <code>drafts/initial/</code> 生成可运行的初始代码草稿骨架（推荐新项目勾选）
+          </span>
+          <span v-else>
+            Generate a runnable starter code draft in <code>drafts/initial/</code> (recommended)
+          </span>
         </label>
         <p v-if="formError" class="error-message" role="alert">{{ formError }}</p>
         <div class="modal-actions">
-          <TButton variant="outline" @click="emit('close')">取消</TButton>
-          <TButton theme="primary" type="submit" :loading="busy">登记算法</TButton>
+          <TButton variant="outline" @click="emit('close')">{{ tr('取消', 'Cancel') }}</TButton>
+          <TButton theme="primary" type="submit" :loading="busy">
+            {{ tr('登记算法', 'Register Algorithm') }}
+          </TButton>
         </div>
       </form>
     </template>
@@ -1383,11 +1635,11 @@ async function executeConfirmDelete() {
         <p class="modal-description"><code>{{ modal.item.path }}algo.json</code></p>
         <div class="form-grid">
           <label>
-            算法名称
+            {{ tr('算法名称', 'Algorithm Name') }}
             <input v-model.trim="programForm.name" required />
           </label>
           <label>
-            运行语言
+            {{ tr('运行语言', 'Language') }}
             <select v-model="programForm.lang">
               <option value="C++">C++</option>
               <option value="Python">Python</option>
@@ -1395,26 +1647,35 @@ async function executeConfirmDelete() {
           </label>
         </div>
         <label>
-          算法说明
+          {{ tr('算法说明', 'Description') }}
           <textarea v-model.trim="programForm.description" rows="2" />
         </label>
         <label>
-          研究组标签（逗号分隔）
+          {{ tr('研究组标签（逗号分隔）', 'Group Tags (comma-separated)') }}
           <input v-model="programForm.tags" />
         </label>
         <label v-if="programForm.lang === 'C++'">
-          编译命令
+          {{ tr('编译命令', 'Build Command') }}
           <input v-model="programForm.build" required />
         </label>
         <label>
-          启动模板
+          {{ tr('启动模板', 'Launch Template') }}
           <input v-model="programForm.launch" required />
         </label>
-        <p class="subtle">模板必须包含 <code>{config_path}</code> 和 <code>{output_path}</code>。</p>
+        <p class="subtle">
+          <template v-if="!isEn">
+            模板必须包含 <code>{config_path}</code> 和 <code>{output_path}</code>。
+          </template>
+          <template v-else>
+            Must include both <code>{config_path}</code> and <code>{output_path}</code> placeholders.
+          </template>
+        </p>
         <p v-if="formError" class="error-message" role="alert">{{ formError }}</p>
         <div class="modal-actions">
-          <TButton variant="outline" @click="emit('close')">取消</TButton>
-          <TButton theme="primary" type="submit" :loading="busy">保存配置</TButton>
+          <TButton variant="outline" @click="emit('close')">{{ tr('取消', 'Cancel') }}</TButton>
+          <TButton theme="primary" type="submit" :loading="busy">
+            {{ tr('保存配置', 'Save Configuration') }}
+          </TButton>
         </div>
       </form>
     </template>
@@ -1424,28 +1685,36 @@ async function executeConfirmDelete() {
       <form class="form-stack" @submit.prevent="submitDataset">
         <div class="form-grid">
           <label>
-            数据集名称
+            {{ tr('数据集名称', 'Dataset Name') }}
             <input v-model.trim="dsForm.name" required />
           </label>
           <label>
-            数据类型
-            <input v-model.trim="dsForm.type" placeholder="例如 向量特征" required />
+            {{ tr('数据类型', 'Data Type') }}
+            <input
+              v-model.trim="dsForm.type"
+              :placeholder="tr('例如 向量特征', 'e.g. Dense Vectors')"
+              required
+            />
           </label>
           <label>
-            数据大小
-            <input v-model.trim="dsForm.size" placeholder="例如 512 MB" required />
+            {{ tr('数据大小', 'Dataset Size') }}
+            <input
+              v-model.trim="dsForm.size"
+              :placeholder="tr('例如 512 MB', 'e.g. 512 MB')"
+              required
+            />
           </label>
           <label>
-            研究组标签（逗号分隔）
+            {{ tr('研究组标签（逗号分隔）', 'Group Tags (comma-separated)') }}
             <input v-model="dsForm.tags" />
           </label>
         </div>
         <label>
-          构造背景
+          {{ tr('构造背景', 'Background & Description') }}
           <textarea v-model.trim="dsForm.desc" rows="2" required />
         </label>
         <label>
-          目录结构
+          {{ tr('目录结构', 'Directory Structure') }}
           <textarea
             v-model.trim="dsForm.tree"
             rows="4"
@@ -1455,19 +1724,26 @@ async function executeConfirmDelete() {
           />
         </label>
         <p class="subtle">
-          每行填一个相对路径，如 <code>queries/01/1a.sql</code>。空文件夹用末尾带
-          <code>/</code> 的路径表示。
+          <template v-if="!isEn">
+            每行填一个相对路径，如 <code>queries/01/1a.sql</code>。空文件夹用末尾带
+            <code>/</code> 的路径表示。
+          </template>
+          <template v-else>
+            One relative path per line (e.g. <code>queries/01/1a.sql</code>). End empty folders with
+            a trailing <code>/</code>.
+          </template>
         </p>
         <label>
-          读取流程
+          {{ tr('读取流程', 'Loading Guide') }}
           <textarea v-model.trim="dsForm.loading" rows="2" required />
         </label>
         <label>
-          服务器路径映射（JSON，可先填 <code>{}</code> 后续补充）
+          <span v-if="!isEn">服务器路径映射（JSON，可先填 <code>{}</code> 后续补充）</span>
+          <span v-else>Server Mount Paths (JSON; use <code>{}</code> if adding hosts later)</span>
           <textarea v-model="dsForm.pathsText" rows="3" spellcheck="false" />
         </label>
         <div v-if="store.servers.length" class="button-row wrap">
-          <span class="subtle">快速填入已登记服务器：</span>
+          <span class="subtle">{{ tr('快速填入已登记服务器：', 'Quick-insert registered host:') }}</span>
           <button
             v-for="srv in store.servers"
             :key="srv.id"
@@ -1478,8 +1754,10 @@ async function executeConfirmDelete() {
         </div>
         <p v-if="formError" class="error-message" role="alert">{{ formError }}</p>
         <div class="modal-actions">
-          <TButton variant="outline" @click="emit('close')">取消</TButton>
-          <TButton theme="primary" type="submit" :loading="busy">保存数据集</TButton>
+          <TButton variant="outline" @click="emit('close')">{{ tr('取消', 'Cancel') }}</TButton>
+          <TButton theme="primary" type="submit" :loading="busy">
+            {{ tr('保存数据集', 'Save Dataset') }}
+          </TButton>
         </div>
       </form>
     </template>
@@ -1489,20 +1767,27 @@ async function executeConfirmDelete() {
       <form class="form-stack" @submit.prevent="submitReport">
         <div class="form-grid">
           <label>
-            报告标题
-            <input v-model.trim="reportForm.name" placeholder="例如 SIFT1M 预取优化评估" required />
+            {{ tr('报告标题', 'Report Title') }}
+            <input
+              v-model.trim="reportForm.name"
+              :placeholder="tr('例如 SIFT1M 预取优化评估', 'e.g. SIFT1M Prefetch Evaluation')"
+              required
+            />
           </label>
           <label>
-            文件名标识（选填）
-            <input v-model.trim="reportForm.filename" placeholder="例如 sift1m-eval（自动存至 reports/）" />
+            {{ tr('文件名标识（选填）', 'Filename Slug (optional)') }}
+            <input
+              v-model.trim="reportForm.filename"
+              :placeholder="tr('例如 sift1m-eval（自动存至 reports/）', 'e.g. sift1m-eval (saved under reports/)')"
+            />
           </label>
         </div>
         <label>
-          研究组标签（逗号分隔）
+          {{ tr('研究组标签（逗号分隔）', 'Group Tags (comma-separated)') }}
           <input v-model="reportForm.tags" />
         </label>
         <fieldset v-if="store.runs.length" class="whitelist">
-          <legend>关联实验运行记录（选填）</legend>
+          <legend>{{ tr('关联实验运行记录（选填）', 'Linked Experiment Runs (optional)') }}</legend>
           <div class="workspace-tag-picker">
             <label v-for="r in store.runs.slice(0, 24)" :key="r.id">
               <input v-model="reportForm.runs" type="checkbox" :value="r.id" />
@@ -1511,13 +1796,15 @@ async function executeConfirmDelete() {
           </div>
         </fieldset>
         <label>
-          Markdown 正文
+          {{ tr('Markdown 正文', 'Markdown Body') }}
           <textarea v-model="reportForm.body" rows="8" required />
         </label>
         <p v-if="formError" class="error-message" role="alert">{{ formError }}</p>
         <div class="modal-actions">
-          <TButton variant="outline" @click="emit('close')">取消</TButton>
-          <TButton theme="primary" type="submit" :loading="busy">保存并归档报告</TButton>
+          <TButton variant="outline" @click="emit('close')">{{ tr('取消', 'Cancel') }}</TButton>
+          <TButton theme="primary" type="submit" :loading="busy">
+            {{ tr('保存并归档报告', 'Save & Archive Report') }}
+          </TButton>
         </div>
       </form>
     </template>
@@ -1525,18 +1812,23 @@ async function executeConfirmDelete() {
     <!-- 工作区协议速查 -->
     <template v-else-if="modal.kind === 'protocol'">
       <p class="modal-description">
-        外部 AI 通过本地工作区文件交换草稿、任务、结果和报告。审阅模式下，版本归档与任务入队由用户在界面确认。
+        {{
+          tr(
+            '外部 AI 通过本地工作区文件交换草稿、任务、结果和报告。审阅模式下，版本归档与任务入队由用户在界面确认。',
+            'External AI agents exchange drafts, tasks, outputs, and reports via local workspace files. In Review Mode, archiving and queue submission require human confirmation.',
+          )
+        }}
         <a
           class="text-button"
-          :href="store.isDemo ? '/AGENT_PROTOCOL.md?env=demo' : '/AGENT_PROTOCOL.md'"
+          :href="protocolHref"
           target="_blank"
           rel="noopener"
         >
-          查看 AGENT_PROTOCOL.md
+          {{ isEn ? 'View AGENT_PROTOCOL.en.md' : '查看 AGENT_PROTOCOL.md' }}
         </a>
       </p>
       <div class="protocol-tree">
-        <div v-for="[path, desc] in PROTOCOL_ENTRIES" :key="path">
+        <div v-for="[path, desc] in protocolEntries" :key="path">
           <LabIcon :name="path.endsWith('/') ? 'folder' : 'file-text'" />
           <code>{{ path }}</code>
           <span>{{ desc }}</span>

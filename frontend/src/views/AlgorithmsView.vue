@@ -5,6 +5,7 @@ import { apiRequest } from '@/api/client';
 import FileDiffPanel from '@/components/FileDiffPanel.vue';
 import LabIcon from '@/components/LabIcon.vue';
 import VersionDag from '@/components/VersionDag.vue';
+import { tr, useI18n } from '@/i18n';
 import { useLabOpsStore } from '@/stores/labops';
 import type { AlgorithmItem, AlgorithmVersion, DiffFileEntry } from '@/types/labops';
 import type { ParsedRoute } from '@/utils/route';
@@ -22,6 +23,7 @@ const emit = defineEmits<{
 }>();
 
 const store = useLabOpsStore();
+const { isEn } = useI18n();
 
 const search = ref('');
 const selectedAlgoId = ref('');
@@ -98,7 +100,7 @@ async function loadVersionDiff() {
     return;
   }
   if (props.route.from && !compareBase.value) {
-    compareError.value = '找不到所选基准版本。';
+    compareError.value = tr('找不到所选基准版本。', 'Selected base version not found.');
     compareFiles.value = [];
     return;
   }
@@ -123,7 +125,10 @@ async function loadVersionDiff() {
     compareFiles.value = res.files;
     compareTotals.value = res.totals;
   } catch (err) {
-    compareError.value = err instanceof Error ? err.message : '读取版本差异失败。';
+    compareError.value =
+      err instanceof Error
+        ? err.message
+        : tr('读取版本差异失败。', 'Failed to load version diff.');
     compareFiles.value = [];
   } finally {
     compareLoading.value = false;
@@ -173,25 +178,29 @@ defineExpose({ selectAlgo });
 </script>
 
 <template>
-  <section v-if="route.view === 'algorithms' || route.view === 'versions'" aria-label="算法库">
+  <section v-if="route.view === 'algorithms' || route.view === 'versions'" :aria-label="tr('算法库', 'Algorithms')">
     <div class="section-heading">
       <template v-if="route.view === 'algorithms'">
         <label class="search-box">
           <LabIcon name="search" />
-          <input v-model="search" placeholder="搜索算法或标签" aria-label="搜索算法" />
+          <input
+            v-model="search"
+            :placeholder="tr('搜索算法或标签', 'Search algorithms or tags')"
+            :aria-label="tr('搜索算法', 'Search algorithms')"
+          />
         </label>
         <TButton variant="outline" theme="primary" @click="emit('openCreateAlgo')">
           <template #icon><LabIcon name="plus" /></template>
-          登记算法
+          {{ tr('登记算法', 'Register Algorithm') }}
         </TButton>
       </template>
       <a v-else class="text-button" href="#algorithms" @click.prevent="emit('navigate', 'algorithms')">
-        返回算法库
+        {{ tr('返回算法库', 'Back to Algorithms') }}
       </a>
     </div>
 
     <div v-if="currentAlgo" :class="{ 'library-layout': route.view === 'algorithms' }">
-      <section v-if="route.view === 'algorithms'" class="panel asset-list" aria-label="算法列表">
+      <section v-if="route.view === 'algorithms'" class="panel asset-list" :aria-label="tr('算法列表', 'Algorithm list')">
         <button
           v-for="item in visibleAlgorithms"
           :key="item.id"
@@ -204,7 +213,7 @@ defineExpose({ selectAlgo });
           <LabIcon name="box" />
           <span>
             <strong>{{ item.name }}</strong>
-            <small>{{ item.lang }} · {{ item.versions.length }} 个版本</small>
+            <small>{{ item.lang }} · {{ tr(`${item.versions.length} 个版本`, `${item.versions.length} version(s)`) }}</small>
           </span>
         </button>
       </section>
@@ -213,7 +222,7 @@ defineExpose({ selectAlgo });
         <div class="graph-head">
           <div>
             <h2>{{ currentAlgo.name }}</h2>
-            <p>{{ currentAlgo.description || '尚未填写算法说明。' }}</p>
+            <p>{{ currentAlgo.description || tr('尚未填写算法说明。', 'No description provided yet.') }}</p>
             <code>{{ currentAlgo.path }}</code>
             <div class="tag-list">
               <span v-for="tag in currentAlgo.tags" :key="tag" class="mini-tag">{{ tag }}</span>
@@ -223,13 +232,15 @@ defineExpose({ selectAlgo });
             <TButton
               variant="outline"
               @click="emit('openPrepare', { algorithm: currentAlgo, parent: currentVersion })"
-            >{{ currentVersion ? '准备更新' : '放入初始草稿' }}</TButton>
-            <TButton variant="outline" @click="emit('openProgram', currentAlgo)">程序配置</TButton>
+            >{{ currentVersion ? tr('准备更新', 'Prepare Update') : tr('放入初始草稿', 'Prepare Initial Draft') }}</TButton>
+            <TButton variant="outline" @click="emit('openProgram', currentAlgo)">
+              {{ tr('程序配置', 'Program Config') }}
+            </TButton>
             <button
               type="button"
               class="text-button danger-text"
               @click="emit('openDeleteAlgo', currentAlgo)"
-            >删除</button>
+            >{{ tr('删除', 'Delete') }}</button>
             <a
               v-if="route.view === 'algorithms' && currentAlgo.versions.length"
               class="text-button"
@@ -238,7 +249,7 @@ defineExpose({ selectAlgo });
                 emit('navigate', `algorithms/${encodeURIComponent(currentAlgo.id)}/versions`)
               "
             >
-              <LabIcon name="external" />查看完整版本图
+              <LabIcon name="external" />{{ tr('查看完整版本图', 'Full Lineage Graph') }}
             </a>
           </div>
         </div>
@@ -246,15 +257,17 @@ defineExpose({ selectAlgo });
         <div class="graph-section">
           <div class="diff-heading">
             <div>
-              <h3>版本演化</h3>
-              <span class="legend"><i />已归档 <i class="auto" />自主冻结</span>
+              <h3>{{ tr('版本演化', 'Version Lineage') }}</h3>
+              <span class="legend">
+                <i />{{ tr('已归档', 'Archived') }} <i class="auto" />{{ tr('自主冻结', 'Auto-Frozen') }}
+              </span>
             </div>
             <button
               v-if="currentAlgo.versions.length > 1"
               type="button"
               class="text-button"
               @click="openVersionCompare()"
-            >版本对比</button>
+            >{{ tr('版本对比', 'Compare Versions') }}</button>
           </div>
           <VersionDag
             v-if="currentAlgo.versions.length"
@@ -264,32 +277,40 @@ defineExpose({ selectAlgo });
             @choose="selectedVersionId = $event"
           />
           <p v-else class="info-box">
-            此算法尚无已归档版本。请将初始代码放入
-            <code>exp_workspace/{{ currentAlgo.path }}drafts/&lt;目录名&gt;/</code>，前往收件箱归档首个基线版本。
+            <template v-if="!isEn">
+              此算法尚无已归档版本。请将初始代码放入
+              <code>{{ store.workspaceLabel }}{{ currentAlgo.path }}drafts/&lt;目录名&gt;/</code>，前往收件箱归档首个基线版本。
+            </template>
+            <template v-else>
+              No archived versions yet. Place initial source files in
+              <code>{{ store.workspaceLabel }}{{ currentAlgo.path }}drafts/&lt;folder&gt;/</code> and archive the first baseline in the Inbox.
+            </template>
           </p>
         </div>
 
         <div v-if="currentVersion" class="graph-footer">
           <div>
             <span class="status-chip" :class="currentVersion.auto ? 'violet' : 'green'">
-              <i />{{ currentVersion.auto ? 'auto' : '已归档' }}
+              <i />{{ currentVersion.auto ? 'auto' : tr('已归档', 'Archived') }}
             </span>
             <code>{{ currentVersion.id }}</code>
             <span>{{ currentVersion.note }}</span>
           </div>
-          <TButton variant="outline" @click="openVersionCompare(currentVersion)">查看 Diff</TButton>
+          <TButton variant="outline" @click="openVersionCompare(currentVersion)">
+            {{ tr('查看 Diff', 'View Diff') }}
+          </TButton>
         </div>
       </section>
 
       <section v-if="route.view === 'versions'" class="panel table-wrap page-section">
-        <table aria-label="版本列表">
+        <table :aria-label="tr('版本列表', 'Version list')">
           <thead>
             <tr>
-              <th>版本</th>
-              <th>父版本</th>
-              <th>更新日期</th>
-              <th>说明</th>
-              <th>操作</th>
+              <th>{{ tr('版本', 'Version') }}</th>
+              <th>{{ tr('父版本', 'Parent') }}</th>
+              <th>{{ tr('更新日期', 'Date') }}</th>
+              <th>{{ tr('说明', 'Summary') }}</th>
+              <th>{{ tr('操作', 'Actions') }}</th>
             </tr>
           </thead>
           <tbody>
@@ -301,10 +322,10 @@ defineExpose({ selectAlgo });
               <td>
                 <div class="button-row">
                   <button type="button" class="text-button" @click="locateInGraph(ver.id)">
-                    在图中定位
+                    {{ tr('在图中定位', 'Locate in Graph') }}
                   </button>
                   <button type="button" class="text-button" @click="openVersionCompare(ver)">
-                    查看 Diff
+                    {{ tr('查看 Diff', 'View Diff') }}
                   </button>
                 </div>
               </td>
@@ -316,10 +337,22 @@ defineExpose({ selectAlgo });
 
     <div v-else class="panel empty">
       <LabIcon name="box" />
-      <h2>{{ route.view === 'versions' ? '找不到此算法' : '尚未登记任何算法' }}</h2>
+      <h2>
+        {{
+          route.view === 'versions'
+            ? tr('找不到此算法', 'Algorithm Not Found')
+            : tr('尚未登记任何算法', 'No Algorithms Registered')
+        }}
+      </h2>
       <p v-if="route.view === 'algorithms'">
-        点击「登记算法」创建 C++ 或 Python 实验程序目录，或直接在
-        <code>exp_workspace/algos/</code> 下新建算法目录。
+        <template v-if="!isEn">
+          点击「登记算法」创建 C++ 或 Python 实验程序目录，或直接在
+          <code>{{ store.workspaceLabel }}algos/</code> 下新建算法目录。
+        </template>
+        <template v-else>
+          Click "Register Algorithm" to create a C++ or Python program folder, or add a directory directly under
+          <code>{{ store.workspaceLabel }}algos/</code>.
+        </template>
       </p>
       <TButton
         v-if="route.view === 'algorithms'"
@@ -327,60 +360,62 @@ defineExpose({ selectAlgo });
         @click="emit('openCreateAlgo')"
       >
         <template #icon><LabIcon name="plus" /></template>
-        登记第一个算法
+        {{ tr('登记第一个算法', 'Register First Algorithm') }}
       </TButton>
     </div>
   </section>
 
-  <section v-else aria-label="版本文件对比">
+  <section v-else :aria-label="tr('版本文件对比', 'Version File Comparison')">
     <div class="section-heading">
-      <h2>{{ currentAlgo?.name || '算法' }} · 版本对比</h2>
+      <h2>{{ currentAlgo?.name || tr('算法', 'Algorithm') }} · {{ tr('版本对比', 'Version Diff') }}</h2>
       <a
         v-if="currentAlgo"
         class="text-button"
         :href="`#algorithms/${encodeURIComponent(currentAlgo.id)}/versions`"
         @click.prevent="emit('navigate', `algorithms/${encodeURIComponent(currentAlgo.id)}/versions`)"
-      >返回版本图</a>
+      >{{ tr('返回版本图', 'Back to Lineage Graph') }}</a>
       <a v-else class="text-button" href="#algorithms" @click.prevent="emit('navigate', 'algorithms')">
-        返回算法库
+        {{ tr('返回算法库', 'Back to Algorithms') }}
       </a>
     </div>
 
     <template v-if="currentAlgo">
       <div class="version-compare-toolbar">
         <label>
-          基准版本
+          {{ tr('基准版本', 'Base Version') }}
           <select
             class="field-select"
             :value="compareBase?.id || ''"
             @change="changeCompareSide('base', ($event.target as HTMLSelectElement).value)"
           >
-            <option value="">空目录</option>
+            <option value="">{{ tr('空目录', 'Empty Directory') }}</option>
             <option v-for="v in currentAlgo.versions" :key="v.id" :value="v.id">{{ v.id }}</option>
           </select>
         </label>
         <LabIcon name="chevron-right" />
         <label>
-          目标版本
+          {{ tr('目标版本', 'Target Version') }}
           <select
             class="field-select"
             :value="compareHead?.id || ''"
             @change="changeCompareSide('head', ($event.target as HTMLSelectElement).value)"
           >
-            <option value="" disabled>选择目标版本</option>
+            <option value="" disabled>{{ tr('选择目标版本', 'Select target version') }}</option>
             <option v-for="v in currentAlgo.versions" :key="v.id" :value="v.id">{{ v.id }}</option>
           </select>
         </label>
         <div class="version-total">
-          <strong>{{ compareFiles.length }} 个文件</strong>
+          <strong>{{ tr(`${compareFiles.length} 个文件`, `${compareFiles.length} file(s)`) }}</strong>
           <span class="diff-count plus">+{{ compareTotals.added }}</span>
           <span class="diff-count minus">−{{ compareTotals.removed }}</span>
-          <span v-if="compareTotals.partial" class="subtle">部分文件无逐行统计</span>
+          <span v-if="compareTotals.partial" class="subtle">
+            {{ tr('部分文件无逐行统计', 'Line stats omitted for binary/large files') }}
+          </span>
         </div>
       </div>
 
       <details v-if="compareHead" class="compare-message">
-        <summary>目标版本的提交说明</summary>
+        <summary>{{ tr('目标版本的提交说明', 'Target Version Commit Message') }}</summary>
         <p class="commit-body">{{ compareHead.message || compareHead.note }}</p>
       </details>
 
@@ -394,15 +429,15 @@ defineExpose({ selectAlgo });
         {{
           compareError ||
           (!compareHead
-            ? '请选择有效的目标版本。'
+            ? tr('请选择有效的目标版本。', 'Select a valid target version.')
             : compareBase?.id === compareHead.id
-              ? '请选择两个不同的版本。'
+              ? tr('请选择两个不同的版本。', 'Select two different versions.')
               : compareLoading
-                ? '正在读取版本文件…'
-                : '当前版本之间没有文件差异。')
+                ? tr('正在读取版本文件…', 'Loading version files…')
+                : tr('当前版本之间没有文件差异。', 'No file differences between these versions.'))
         }}
       </p>
     </template>
-    <p v-else class="info-box">找不到算法。</p>
+    <p v-else class="info-box">{{ tr('找不到算法。', 'Algorithm not found.') }}</p>
   </section>
 </template>

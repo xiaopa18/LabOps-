@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { Button as TButton } from 'tdesign-vue-next';
 import { apiRequest } from '@/api/client';
 import LabIcon from '@/components/LabIcon.vue';
+import { formatBindingText, formatRunState, tr } from '@/i18n';
 import { useLabOpsStore } from '@/stores/labops';
 import type { CsvPageResponse, RunRecord, ServerItem } from '@/types/labops';
 import type { ParsedRoute } from '@/utils/route';
@@ -41,6 +42,8 @@ const outputFeedback = ref('');
 
 const chartMetric = ref('');
 const CHART_COLORS = ['#0052d9', '#41878d', '#6b7684', '#ac6e37'];
+
+const STATUS_OPTIONS = ['运行中', '排队中', '已完成', '失败', '已取消'] as const;
 
 watch(
   () => store.activeGroup,
@@ -123,15 +126,14 @@ async function advanceQueue() {
     store.runs = res.runs;
     store.servers = res.servers;
     Object.assign(store.mode, res.mode);
-    store.notify(res.message);
+    store.notifyTranslated(res.message);
   } catch (err) {
-    store.notify(err instanceof Error ? err.message : '调度推进失败');
+    store.notify(err instanceof Error ? err.message : tr('调度推进失败', 'Failed to advance simulation'));
   } finally {
     advancing.value = false;
   }
 }
 
-// 运行详情加载
 const activeRun = computed<RunRecord | undefined>(() => {
   if (detailRun.value && detailRun.value.id === props.route.id) {
     const fromStore = store.runs.find((r) => r.id === props.route.id);
@@ -152,7 +154,10 @@ async function loadRunDetailAndCsv(runId: string, page = 1) {
     detailRun.value = run;
     csvPageData.value = csv;
   } catch (err) {
-    csvError.value = err instanceof Error ? err.message : '读取运行详情失败。';
+    csvError.value =
+      err instanceof Error
+        ? err.message
+        : tr('读取运行详情失败。', 'Failed to load run details.');
   }
 }
 
@@ -176,7 +181,10 @@ async function changeCsvPage(nextPage: number) {
       { query: { page: nextPage, page_size: 25 } },
     );
   } catch (err) {
-    csvError.value = err instanceof Error ? err.message : '读取 CSV 分页失败。';
+    csvError.value =
+      err instanceof Error
+        ? err.message
+        : tr('读取 CSV 分页失败。', 'Failed to load CSV page.');
   }
 }
 
@@ -196,7 +204,10 @@ async function refreshWorkspaceOutput() {
     await changeCsvPage(1);
     detailTab.value = 'csv';
   } catch (err) {
-    outputFeedback.value = err instanceof Error ? err.message : '读取工作区产物失败。';
+    outputFeedback.value =
+      err instanceof Error
+        ? err.message
+        : tr('读取工作区产物失败。', 'Failed to reload workspace outputs.');
   } finally {
     refreshingOutput.value = false;
   }
@@ -210,13 +221,13 @@ const runDetailTabs = computed(() => {
   const r = activeRun.value;
   if (!r) return [];
   return [
-    { id: 'overview', label: '结果概览', visible: true },
+    { id: 'overview', label: tr('结果概览', 'Overview'), visible: true },
     { id: 'metrics', label: 'metrics.json', visible: isComparable(r) },
     { id: 'csv', label: 'result.csv', visible: r.state === '已完成' || csvPageData.value.headers.length > 0 },
     { id: 'config', label: 'config.json', visible: Boolean(r.config) },
     { id: 'meta', label: 'run_meta.json', visible: true },
-    { id: 'error', label: '错误日志', visible: Boolean(r.error) },
-    { id: 'build', label: '编译日志', visible: Boolean(r.buildLog) },
+    { id: 'error', label: tr('错误日志', 'Error Log'), visible: Boolean(r.error) },
+    { id: 'build', label: tr('编译日志', 'Build Log'), visible: Boolean(r.buildLog) },
   ].filter((t) => t.visible);
 });
 
@@ -239,10 +250,10 @@ const runDetailJsonText = computed(() => {
         ...(r.requestedNumaIds ? { requested_numa_ids: r.requestedNumaIds } : {}),
         numa_ids: r.executedOn ? r.numaIds : [],
         gpu_ids: r.executedOn ? r.gpuIds : [],
-        binding: r.executedOn ? r.binding : null,
+        binding: r.executedOn ? formatBindingText(r.binding) : null,
         elapsed: r.elapsed || '—',
         exit_code: r.exitCode,
-        status: r.state,
+        status: formatRunState(r.state),
       },
       null,
       2,
@@ -263,7 +274,6 @@ function formatMetric(val: unknown): string {
   return String(val);
 }
 
-// 对比页逻辑
 const comparedRuns = computed(() => {
   const ids =
     props.route.view === 'comparison'
@@ -304,27 +314,25 @@ function chartBarWidth(run: RunRecord): number {
 </script>
 
 <template>
-  <section v-if="route.view === 'runs'" aria-label="实验运行">
+  <section v-if="route.view === 'runs'" :aria-label="tr('实验运行', 'Experiment Runs')">
     <div data-tour="runs-toolbar" class="section-heading run-toolbar">
       <div class="button-row wrap">
-        <select v-model="runHost" class="field-select" aria-label="服务器">
-          <option value="">全部机器</option>
+        <select v-model="runHost" class="field-select" :aria-label="tr('服务器', 'Server')">
+          <option value="">{{ tr('全部机器', 'All Hosts') }}</option>
           <option v-for="host in runHosts" :key="host" :value="host">{{ host }}</option>
         </select>
-        <select v-model="runStatus" class="field-select" aria-label="运行状态">
-          <option value="">全部状态</option>
-          <option>运行中</option>
-          <option>排队中</option>
-          <option>已完成</option>
-          <option>失败</option>
-          <option>已取消</option>
+        <select v-model="runStatus" class="field-select" :aria-label="tr('运行状态', 'Run status')">
+          <option value="">{{ tr('全部状态', 'All States') }}</option>
+          <option v-for="st in STATUS_OPTIONS" :key="st" :value="st">
+            {{ formatRunState(st) }}
+          </option>
         </select>
         <TButton
           variant="outline"
           :disabled="selectedForCompare.length < 2"
           @click="openComparison()"
         >
-          对比结果<span v-if="selectedForCompare.length">（{{ selectedForCompare.length }}）</span>
+          {{ tr('对比结果', 'Compare') }}<span v-if="selectedForCompare.length"> ({{ selectedForCompare.length }})</span>
         </TButton>
       </div>
       <div class="button-row wrap">
@@ -334,17 +342,17 @@ function chartBarWidth(run: RunRecord): number {
           :loading="advancing"
           @click="advanceQueue"
         >
-          推进模拟调度
+          {{ tr('推进模拟调度', 'Advance Simulation') }}
         </TButton>
         <TButton theme="primary" @click="emit('openNewTask')">
           <template #icon><LabIcon name="plus" /></template>
-          新建任务
+          {{ tr('新建任务', 'New Task') }}
         </TButton>
       </div>
     </div>
 
     <div class="panel table-wrap">
-      <table aria-label="实验运行列表">
+      <table :aria-label="tr('实验运行列表', 'Experiment runs')">
         <thead>
           <tr>
             <th>
@@ -352,17 +360,17 @@ function chartBarWidth(run: RunRecord): number {
                 type="checkbox"
                 :checked="allComparableSelected"
                 :disabled="!comparableRuns.length"
-                aria-label="选择当前可对比的运行"
+                :aria-label="tr('选择当前可对比的运行', 'Select all comparable runs')"
                 @change="toggleSelectAll(($event.target as HTMLInputElement).checked)"
               />
             </th>
-            <th>运行 ID / 算法</th>
-            <th>数据集</th>
-            <th>执行机器</th>
-            <th>状态</th>
-            <th>耗时</th>
-            <th>结束时间</th>
-            <th>操作</th>
+            <th>{{ tr('运行 ID / 算法', 'Run ID / Algorithm') }}</th>
+            <th>{{ tr('数据集', 'Dataset') }}</th>
+            <th>{{ tr('执行机器', 'Host') }}</th>
+            <th>{{ tr('状态', 'Status') }}</th>
+            <th>{{ tr('耗时', 'Elapsed') }}</th>
+            <th>{{ tr('结束时间', 'Finished At') }}</th>
+            <th>{{ tr('操作', 'Actions') }}</th>
           </tr>
         </thead>
         <tbody>
@@ -373,7 +381,7 @@ function chartBarWidth(run: RunRecord): number {
                 v-model="selectedForCompare"
                 type="checkbox"
                 :value="run.id"
-                :aria-label="`选择 ${run.id}`"
+                :aria-label="tr(`选择 ${run.id}`, `Select ${run.id}`)"
               />
             </td>
             <td>
@@ -383,11 +391,13 @@ function chartBarWidth(run: RunRecord): number {
             <td>{{ run.datasetLabel }}</td>
             <td>
               <code v-if="run.executedOn">{{ run.executedOn }}</code>
-              <small v-else-if="run.state === '排队中'">目标 {{ run.server }}</small>
-              <small v-else>未执行</small>
+              <small v-else-if="run.state === '排队中'">{{ tr(`目标 ${run.server}`, `Target ${run.server}`) }}</small>
+              <small v-else>{{ tr('未执行', 'Not executed') }}</small>
             </td>
             <td>
-              <span class="status-chip" :class="statusColor(run.state)"><i />{{ run.state }}</span>
+              <span class="status-chip" :class="statusColor(run.state)">
+                <i />{{ formatRunState(run.state) }}
+              </span>
             </td>
             <td class="mono">{{ run.elapsed || '—' }}</td>
             <td>{{ run.date || '—' }}</td>
@@ -397,76 +407,86 @@ function chartBarWidth(run: RunRecord): number {
                   class="text-button"
                   :href="`#runs/${encodeURIComponent(run.id)}`"
                   @click.prevent="emit('navigate', `runs/${encodeURIComponent(run.id)}`)"
-                >{{ canCancel(run) ? '查看详情' : '查看结果' }}</a>
+                >{{ canCancel(run) ? tr('查看详情', 'Details') : tr('查看结果', 'Results') }}</a>
                 <button
                   v-if="canCancel(run)"
                   type="button"
                   class="text-button danger-text"
                   @click="emit('openCancelRun', run)"
-                >{{ run.state === '运行中' ? '取消运行' : '取消排队' }}</button>
+                >{{ run.state === '运行中' ? tr('取消运行', 'Cancel Run') : tr('取消排队', 'Cancel Queue') }}</button>
                 <button
                   v-else
                   type="button"
                   class="text-button danger-text"
                   @click="emit('openDeleteRun', run)"
-                >删除</button>
+                >{{ tr('删除', 'Delete') }}</button>
               </div>
             </td>
           </tr>
         </tbody>
       </table>
       <div v-if="!visibleRuns.length" class="empty">
-        <p>当前筛选下没有运行。</p>
+        <p>{{ tr('当前筛选下没有运行。', 'No runs match the current filter.') }}</p>
       </div>
     </div>
   </section>
 
-  <section v-else-if="route.view === 'run'" aria-label="运行详情">
+  <section v-else-if="route.view === 'run'" :aria-label="tr('运行详情', 'Run Details')">
     <div class="section-heading">
-      <a class="text-button" href="#runs" @click.prevent="emit('navigate', 'runs')">返回实验运行</a>
+      <a class="text-button" href="#runs" @click.prevent="emit('navigate', 'runs')">
+        {{ tr('返回实验运行', 'Back to Runs') }}
+      </a>
       <TButton
         v-if="activeRun && canCancel(activeRun)"
         theme="danger"
         variant="outline"
         @click="emit('openCancelRun', activeRun)"
-      >{{ activeRun.state === '运行中' ? '取消运行' : '取消排队' }}</TButton>
+      >{{ activeRun.state === '运行中' ? tr('取消运行', 'Cancel Run') : tr('取消排队', 'Cancel Queue') }}</TButton>
       <TButton
         v-else-if="activeRun"
         variant="outline"
         :loading="refreshingOutput"
         @click="refreshWorkspaceOutput"
-      >读取工作区结果</TButton>
+      >{{ tr('读取工作区结果', 'Reload Workspace Output') }}</TButton>
     </div>
 
     <template v-if="activeRun">
       <p v-if="outputFeedback" class="error-message folder-status" role="alert">{{ outputFeedback }}</p>
       <div class="section-heading">
         <h2 class="mono">{{ activeRun.id }}</h2>
-        <span class="status-chip" :class="statusColor(activeRun.state)"><i />{{ activeRun.state }}</span>
+        <span class="status-chip" :class="statusColor(activeRun.state)">
+          <i />{{ formatRunState(activeRun.state) }}
+        </span>
       </div>
 
       <dl class="run-facts">
         <div>
-          <dt>算法版本</dt>
+          <dt>{{ tr('算法版本', 'Algorithm & Version') }}</dt>
           <dd>{{ store.algoName(activeRun.algo) }} · {{ activeRun.version }}</dd>
         </div>
         <div>
-          <dt>数据集</dt>
+          <dt>{{ tr('数据集', 'Dataset') }}</dt>
           <dd>{{ activeRun.datasetLabel }}</dd>
         </div>
         <div>
-          <dt>执行机器</dt>
+          <dt>{{ tr('执行机器', 'Host') }}</dt>
           <dd>
-            <code>{{ activeRun.executedOn || '未执行' }}</code>
-            <small v-if="!activeRun.executedOn">目标 {{ activeRun.server }}</small>
+            <code>{{ activeRun.executedOn || tr('未执行', 'Not executed') }}</code>
+            <small v-if="!activeRun.executedOn">{{ tr(`目标 ${activeRun.server}`, `Target ${activeRun.server}`) }}</small>
           </dd>
         </div>
         <div>
-          <dt>{{ activeRun.state === '排队中' ? '资源等待' : '资源绑定' }}</dt>
-          <dd>{{ activeRun.executedOn || activeRun.state === '排队中' ? activeRun.binding : '—' }}</dd>
+          <dt>{{ activeRun.state === '排队中' ? tr('资源等待', 'Waiting For') : tr('资源绑定', 'Resource Binding') }}</dt>
+          <dd>
+            {{
+              activeRun.executedOn || activeRun.state === '排队中'
+                ? formatBindingText(activeRun.binding)
+                : '—'
+            }}
+          </dd>
         </div>
         <div>
-          <dt>耗时 / 退出码</dt>
+          <dt>{{ tr('耗时 / 退出码', 'Elapsed / Exit Code') }}</dt>
           <dd>{{ activeRun.elapsed || '—' }} / {{ activeRun.exitCode ?? '—' }}</dd>
         </div>
         <div>
@@ -475,7 +495,7 @@ function chartBarWidth(run: RunRecord): number {
         </div>
       </dl>
 
-      <div class="segmented task-editor-tabs" aria-label="运行详情内容">
+      <div class="segmented task-editor-tabs" :aria-label="tr('运行详情内容', 'Run detail tabs')">
         <button
           v-for="tab in runDetailTabs"
           :key="tab.id"
@@ -488,11 +508,11 @@ function chartBarWidth(run: RunRecord): number {
 
       <template v-if="detailTab === 'overview'">
         <div v-if="isComparable(activeRun)" class="panel table-wrap">
-          <table aria-label="结果指标">
+          <table :aria-label="tr('结果指标', 'Summary metrics')">
             <thead>
               <tr>
-                <th>指标</th>
-                <th>数值</th>
+                <th>{{ tr('指标', 'Metric') }}</th>
+                <th>{{ tr('数值', 'Value') }}</th>
               </tr>
             </thead>
             <tbody>
@@ -504,7 +524,11 @@ function chartBarWidth(run: RunRecord): number {
           </table>
         </div>
         <p v-else class="info-box">
-          {{ canCancel(activeRun) ? '运行结束后，这里会显示实验结果。' : '这条运行没有结果指标。' }}
+          {{
+            canCancel(activeRun)
+              ? tr('运行结束后，这里会显示实验结果。', 'Summary metrics will appear here once the run finishes.')
+              : tr('这条运行没有结果指标。', 'No summary metrics recorded for this run.')
+          }}
         </p>
 
         <section
@@ -516,7 +540,7 @@ function chartBarWidth(run: RunRecord): number {
           "
           class="detail-body panel page-section"
         >
-          <h3>产物与报告</h3>
+          <h3>{{ tr('产物与报告', 'Artifacts & Linked Reports') }}</h3>
           <div class="button-row wrap output-files">
             <button
               v-if="isComparable(activeRun)"
@@ -553,24 +577,33 @@ function chartBarWidth(run: RunRecord): number {
         </section>
       </template>
 
-      <section v-else-if="detailTab === 'csv'" aria-label="result.csv 明细">
+      <section v-else-if="detailTab === 'csv'" :aria-label="tr('result.csv 明细', 'result.csv rows')">
         <p v-if="csvError" class="error-message" role="alert">{{ csvError }}</p>
         <p v-else-if="!csvPageData.headers.length" class="info-box">
-          此运行的 output_path 中没有可显示的 result.csv 数据。
+          {{
+            tr(
+              '此运行的 output_path 中没有可显示的 result.csv 数据。',
+              'No displayable result.csv data found in output_path for this run.',
+            )
+          }}
         </p>
         <template v-else>
           <div class="section-heading">
             <code class="csv-path">{{ activeRun.outputPath }}result.csv</code>
             <span class="subtle">
-              {{ csvPageData.truncated ? '预览前 ' : '' }}{{ csvPageData.totalRows }} 行 ·
-              {{ csvPageData.headers.length }} 列
+              {{
+                tr(
+                  `${csvPageData.truncated ? '预览前 ' : ''}${csvPageData.totalRows} 行 · ${csvPageData.headers.length} 列`,
+                  `${csvPageData.truncated ? 'Previewing first ' : ''}${csvPageData.totalRows} row(s) · ${csvPageData.headers.length} col(s)`,
+                )
+              }}
             </span>
           </div>
           <div class="panel table-wrap">
-            <table class="csv-table" aria-label="result.csv 结果数据">
+            <table class="csv-table" :aria-label="tr('result.csv 结果数据', 'result.csv table')">
               <thead>
                 <tr>
-                  <th scope="col">行</th>
+                  <th scope="col">{{ tr('行', 'Row') }}</th>
                   <th v-for="(col, i) in csvPageData.headers" :key="i" scope="col">{{ col }}</th>
                 </tr>
               </thead>
@@ -584,21 +617,30 @@ function chartBarWidth(run: RunRecord): number {
               </tbody>
             </table>
           </div>
-          <p v-if="!csvPageData.totalRows" class="diff-note">CSV 只有表头。</p>
+          <p v-if="!csvPageData.totalRows" class="diff-note">
+            {{ tr('CSV 只有表头。', 'CSV contains header row only.') }}
+          </p>
           <div v-if="csvPageData.totalPages > 1" class="button-row csv-pagination">
             <TButton
               size="small"
               variant="outline"
               :disabled="csvPageData.page <= 1"
               @click="changeCsvPage(csvPageData.page - 1)"
-            >上一页</TButton>
-            <span>第 {{ csvPageData.page }} / {{ csvPageData.totalPages }} 页</span>
+            >{{ tr('上一页', 'Prev') }}</TButton>
+            <span>
+              {{
+                tr(
+                  `第 ${csvPageData.page} / ${csvPageData.totalPages} 页`,
+                  `Page ${csvPageData.page} / ${csvPageData.totalPages}`,
+                )
+              }}
+            </span>
             <TButton
               size="small"
               variant="outline"
               :disabled="csvPageData.page >= csvPageData.totalPages"
               @click="changeCsvPage(csvPageData.page + 1)"
-            >下一页</TButton>
+            >{{ tr('下一页', 'Next') }}</TButton>
           </div>
         </template>
       </section>
@@ -606,14 +648,16 @@ function chartBarWidth(run: RunRecord): number {
       <pre v-else class="json-preview run-json">{{ runDetailJsonText }}</pre>
     </template>
     <div v-else class="panel empty">
-      <p>找不到此运行。</p>
+      <p>{{ tr('找不到此运行。', 'Run record not found.') }}</p>
     </div>
   </section>
 
-  <section v-else aria-label="运行结果对比">
+  <section v-else :aria-label="tr('运行结果对比', 'Run Comparison')">
     <div class="section-heading">
-      <h2>运行结果对比</h2>
-      <a class="text-button" href="#runs" @click.prevent="emit('navigate', 'runs')">返回实验运行</a>
+      <h2>{{ tr('运行结果对比', 'Experiment Run Comparison') }}</h2>
+      <a class="text-button" href="#runs" @click.prevent="emit('navigate', 'runs')">
+        {{ tr('返回实验运行', 'Back to Runs') }}
+      </a>
     </div>
 
     <template v-if="comparedRuns.length >= 2">
@@ -621,7 +665,7 @@ function chartBarWidth(run: RunRecord): number {
         <table>
           <thead>
             <tr>
-              <th>指标</th>
+              <th>{{ tr('指标', 'Metric') }}</th>
               <th v-for="r in comparedRuns" :key="r.id">
                 <a
                   class="text-button"
@@ -629,7 +673,7 @@ function chartBarWidth(run: RunRecord): number {
                   @click.prevent="emit('navigate', `runs/${encodeURIComponent(r.id)}`)"
                 >{{ r.id }}</a>
                 <small>{{ r.version }} · {{ r.datasetLabel }}</small>
-                <small class="mono">{{ r.executedOn || '未执行' }}</small>
+                <small class="mono">{{ r.executedOn || tr('未执行', 'Not executed') }}</small>
               </th>
             </tr>
           </thead>
@@ -644,7 +688,7 @@ function chartBarWidth(run: RunRecord): number {
 
       <div v-if="numericMetrics.length" class="chart-box">
         <label>
-          图表指标
+          {{ tr('图表指标', 'Chart Metric') }}
           <select v-model="chartMetric">
             <option v-for="k in numericMetrics" :key="k" :value="k">{{ k }}</option>
           </select>
@@ -663,6 +707,8 @@ function chartBarWidth(run: RunRecord): number {
         </div>
       </div>
     </template>
-    <p v-else class="info-box">请选择至少两条有结果的运行。</p>
+    <p v-else class="info-box">
+      {{ tr('请选择至少两条有结果的运行。', 'Select at least two runs with recorded metrics.') }}
+    </p>
   </section>
 </template>

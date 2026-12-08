@@ -4,19 +4,20 @@ import asyncio
 import json
 import shlex
 import time
-from pathlib import Path
 from typing import Any, Callable, Coroutine
 
 from ..config import LabOpsSettings
 from ..db.connection import Database
+from ..demo.seed_data import build_seed_csv
 from ..errors import LabOpsError
 from ..events import EventBus
-from ..demo.seed_data import build_seed_csv
 from .reconciler import WorkspaceManager
 from .schemas import AUTO_OPTIONAL_JOB_KEYS, REQUIRED_JOB_KEYS, parse_job_resources
 from .server_manager import ServerManager
-from .ssh_transport import SSHTransport, list_ssh_config_hosts
+from .ssh_transport import SSHTransport
 from .workspace_fs import read_run_output_dir, safe_rmtree, safe_workspace_path, sha256_text, write_text_lf
+
+TERMINAL_STATES = ("已完成", "失败", "已取消")
 
 
 def format_elapsed(seconds: float | None) -> str:
@@ -43,11 +44,11 @@ def format_waiting_label(numa_count: int, req_numa_ids: list[int] | None, gpu_co
         parts.append(f"{numa_count} 个空闲 NUMA 节点")
     if gpu_count > 0:
         parts.append(f"{gpu_count} 块 GPU")
-    return f"等待 {' 和 '.join(parts)}" if parts else "等待调度"
+    return f"等待 {' 和 '.join(parts)}" if parts else "等待实时负载空闲"
 
 
 class RunScheduler:
-    """统一管理任务校验入队、按服务器队首拓扑感知调度、远端 tmux 执行与产物归档。"""
+    """统一管理任务校验入队、实时负载感知调度、取消与启动协调、远端 tmux 执行与流式产物归档。"""
 
     def __init__(
         self,
@@ -64,10 +65,20 @@ class RunScheduler:
         self.workspace = workspace
         self.servers = servers
         self.events = events
+        self._ws_namespace = sha256_text(str(self.workspace.root.resolve()))[:8]
         self._sched_lock = asyncio.Lock()
+        self._run_locks: dict[str, asyncio.Lock] = {}
+        self._inflight_launches: dict[str, asyncio.Task[bool]] = {}
         self._wakeup = asyncio.Event()
         self._bg_tasks: list[asyncio.Task[Any]] = []
         self._on_auto_timeout: Callable[[str], Coroutine[Any, Any, None]] | None = None
+
+    def _get_run_lock(self, run_id: str) -> asyncio.Lock:
+        lock = self._run_locks.get(run_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._run_locks[run_id] = lock
+        return lock
 
     def set_auto_timeout_callback(self, cb: Callable[[str], Coroutine[Any, Any, None]]) -> None:
         self._on_auto_timeout = cb
@@ -76,11 +87,19 @@ class RunScheduler:
         self._wakeup.set()
 
     async def start_background_workers(self) -> None:
+        if self.settings.is_demo:
+            return
         await self._recover_active_remote_runs()
         self._bg_tasks.append(asyncio.create_task(self._scheduler_loop(), name="run-scheduler-loop"))
         self._bg_tasks.append(asyncio.create_task(self._monitor_loop(), name="run-monitor-loop"))
 
     async def stop_background_workers(self) -> None:
+        for t in list(self._inflight_launches.values()):
+            t.cancel()
+        if self._inflight_launches:
+            await asyncio.gather(*self._inflight_launches.values(), return_exceptions=True)
+        self._inflight_launches.clear()
+
         for t in self._bg_tasks:
             t.cancel()
         if self._bg_tasks:
@@ -92,6 +111,8 @@ class RunScheduler:
             self._wakeup.clear()
             try:
                 await self.schedule_real_queues()
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 pass
             try:
@@ -130,7 +151,13 @@ class RunScheduler:
         )
         return candidate
 
-    async def validate_job_item(self, job: Any, *, allow_auto_fields: bool = False) -> dict[str, Any]:
+    async def validate_job_item(
+        self,
+        job: Any,
+        *,
+        allow_auto_fields: bool = False,
+        planned_versions: dict[tuple[str, str], str] | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(job, dict) or isinstance(job, list):
             raise LabOpsError(400, "任务项必须是 JSON 对象。")
         keys = set(job.keys())
@@ -151,7 +178,18 @@ class RunScheduler:
             "SELECT algo_id, version_id FROM algorithm_versions WHERE algo_id = ? AND version_id = ?",
             (algo_id, ver_id),
         )
-        if ver_row is None:
+        resolved_algo_id: str
+        resolved_ver_id: str
+        if ver_row is not None:
+            resolved_algo_id = ver_row["algo_id"]
+            resolved_ver_id = ver_row["version_id"]
+        elif planned_versions and (algo_id, ver_id.lower()) in planned_versions:
+            algo_row = await self.db.fetch_one("SELECT id FROM algorithms WHERE id = ?", (algo_id,))
+            if algo_row is None:
+                raise LabOpsError(400, "请选择已登记的有效算法。")
+            resolved_algo_id = algo_row["id"]
+            resolved_ver_id = planned_versions[(algo_id, ver_id.lower())]
+        else:
             raise LabOpsError(400, "请选择已冻结的有效算法版本。")
 
         ds_name = job.get("dataset_name")
@@ -185,8 +223,8 @@ class RunScheduler:
         parsed_res = parse_job_resources(resources, topo, exact_alias)
 
         return {
-            "algo_id": ver_row["algo_id"],
-            "version_id": ver_row["version_id"],
+            "algo_id": resolved_algo_id,
+            "version_id": resolved_ver_id,
             "dataset_id": ds_row["id"],
             "dataset_name": ds_row["name"],
             "dataset_server_path": matched_path,
@@ -197,7 +235,13 @@ class RunScheduler:
             "config": job["config"],
         }
 
-    async def validate_payload(self, payload: Any, *, allow_auto_fields: bool = False) -> list[dict[str, Any]]:
+    async def validate_payload(
+        self,
+        payload: Any,
+        *,
+        allow_auto_fields: bool = False,
+        planned_versions: dict[tuple[str, str], str] | None = None,
+    ) -> list[dict[str, Any]]:
         if isinstance(payload, list):
             items = payload
         elif isinstance(payload, dict):
@@ -210,7 +254,13 @@ class RunScheduler:
         validated: list[dict[str, Any]] = []
         for idx, entry in enumerate(items):
             try:
-                validated.append(await self.validate_job_item(entry, allow_auto_fields=allow_auto_fields))
+                validated.append(
+                    await self.validate_job_item(
+                        entry,
+                        allow_auto_fields=allow_auto_fields,
+                        planned_versions=planned_versions,
+                    )
+                )
             except LabOpsError as exc:
                 prefix = f"第 {idx + 1} 组：" if len(items) > 1 else ""
                 raise LabOpsError(exc.status_code, f"{prefix}{exc.message}") from exc
@@ -232,8 +282,14 @@ class RunScheduler:
             for job in validated_jobs:
                 run_id = await self._next_run_id(conn)
                 srv = job["target_server"]
-                allow_numa = allow_numa_by_server.get(srv) if allow_numa_by_server else None
-                allow_gpu = allow_gpu_by_server.get(srv) if allow_gpu_by_server else None
+                allow_numa = None
+                allow_gpu = None
+                if allow_numa_by_server is not None:
+                    matched_key = next((k for k in allow_numa_by_server if k.lower() == srv.lower()), None)
+                    allow_numa = allow_numa_by_server[matched_key] if matched_key is not None else []
+                if allow_gpu_by_server is not None:
+                    matched_gkey = next((k for k in allow_gpu_by_server if k.lower() == srv.lower()), None)
+                    allow_gpu = allow_gpu_by_server[matched_gkey] if matched_gkey is not None else []
                 waiting = format_waiting_label(job["numa_count"], job["numa_ids"], job["gpu_count"])
                 output_rel = f"runs/{run_id}/output/"
                 await conn.execute(
@@ -301,7 +357,7 @@ class RunScheduler:
             "timeout": row["timeout_min"],
             "gpu": row["req_gpu_count"],
             "numaCount": row["req_numa_count"],
-            "numa": row["req_numa_count"] > 0,
+            "numa": bool(bound_numa) or row["req_numa_count"] > 0,
             "numaIds": bound_numa,
             "gpuIds": bound_gpu,
             "binding": row["binding_label"],
@@ -324,7 +380,6 @@ class RunScheduler:
         if row is None:
             raise LabOpsError(404, f"找不到运行记录 {run_id}。")
         data = self.serialize_run_row(row)
-        # 若本地磁盘有 result.csv 预览，也附带前 256 KiB 以便详情直接渲染
         try:
             disk_out = read_run_output_dir(self.workspace.root, row["output_path"])
             data["metricsDocument"] = disk_out["metricsDocument"]
@@ -351,26 +406,31 @@ class RunScheduler:
         occupied_gpu: set[int],
         job_row: dict[str, Any],
     ) -> tuple[list[int], list[int], list[str]]:
-        """按拓扑亲和性挑选空闲 NUMA 与 GPU；不齐备时返回缺失描述列表。"""
+        """基于实时探测到的 CPU/GPU 占用率与拓扑亲和性挑选可用 NUMA 与 GPU；不满足时返回等待原因。"""
         cpu_thresh = srv["cpuThreshold"]
         gpu_thresh = srv["gpuThreshold"]
         req_numa_count: int = job_row["req_numa_count"]
         req_gpu_count: int = job_row["req_gpu_count"]
+        is_auto = bool(job_row["is_auto"])
         req_numa_ids: list[int] | None = (
             json.loads(job_row["req_numa_ids_json"]) if job_row["req_numa_ids_json"] else None
         )
         allow_numa: set[int] | None = (
-            set(json.loads(job_row["allow_numa_ids_json"])) if job_row["allow_numa_ids_json"] else None
+            set(json.loads(job_row["allow_numa_ids_json"])) if job_row["allow_numa_ids_json"] is not None else None
         )
         allow_gpu: set[int] | None = (
-            set(json.loads(job_row["allow_gpu_ids_json"])) if job_row["allow_gpu_ids_json"] else None
+            set(json.loads(job_row["allow_gpu_ids_json"])) if job_row["allow_gpu_ids_json"] is not None else None
         )
 
         free_numa: list[int] = []
+        any_idle_host_numa = False
         for nid, node in enumerate(srv["numa"]):
-            if nid in occupied_numa or node.get("cpu", 0) >= cpu_thresh:
+            cpu_busy = node.get("cpu", 0)
+            if cpu_busy < cpu_thresh and nid not in occupied_numa:
+                any_idle_host_numa = True
+            else:
                 continue
-            if allow_numa is not None and nid not in allow_numa:
+            if allow_numa is not None and len(allow_numa) > 0 and nid not in allow_numa:
                 continue
             if req_numa_ids is not None and nid not in req_numa_ids:
                 continue
@@ -386,51 +446,95 @@ class RunScheduler:
             free_gpu.append(gid)
 
         missing: list[str] = []
-        if len(free_numa) < req_numa_count:
-            numa_label = (
-                f"NUMA {', '.join(str(i) for i in req_numa_ids)}"
-                if req_numa_ids
-                else f"{req_numa_count} 个 NUMA 节点"
-            )
-            missing.append(f"{numa_label}（可用 {len(free_numa)}）")
+        if req_numa_count > 0:
+            if len(free_numa) < req_numa_count:
+                numa_label = (
+                    f"NUMA {', '.join(str(i) for i in req_numa_ids)}"
+                    if req_numa_ids
+                    else f"{req_numa_count} 个 NUMA 节点"
+                )
+                missing.append(f"{numa_label}（实时空闲 {len(free_numa)}）")
+        else:
+            # 共享 CPU 请求 (req_numa_count == 0)：仍须检查实时 CPU 负载，且自主探索模式下须严格受白名单约束
+            if allow_numa is not None and len(allow_numa) > 0:
+                if not free_numa:
+                    missing.append("白名单内空闲 NUMA 节点（实时空闲 0）")
+            elif srv["numa"] and not any_idle_host_numa:
+                missing.append("空闲 CPU（整机实时负载高于阈值）")
+
         if len(free_gpu) < req_gpu_count:
-            missing.append(f"{req_gpu_count} 块 GPU（可用 {len(free_gpu)}）")
+            missing.append(f"{req_gpu_count} 块 GPU（实时空闲 {len(free_gpu)}）")
         if missing:
             return [], [], missing
 
-        # 拓扑亲和配对选择
         gpu_numa_map: list[int] = srv.get("gpuNuma") or []
-        if req_numa_ids is not None:
-            chosen_numa = list(req_numa_ids)
-        elif req_numa_count > 0 and req_gpu_count > 0 and gpu_numa_map:
-            # 优先挑选拥有空闲 GPU 的空闲 NUMA 节点
-            gpu_count_on_numa = {
-                nid: sum(1 for gid in free_gpu if gid < len(gpu_numa_map) and gpu_numa_map[gid] == nid)
-                for nid in free_numa
-            }
-            ordered_numa = sorted(free_numa, key=lambda nid: (-gpu_count_on_numa.get(nid, 0), nid))
-            chosen_numa = sorted(ordered_numa[:req_numa_count])
-        else:
-            chosen_numa = free_numa[:req_numa_count]
+        chosen_numa: list[int] = []
+        chosen_gpu: list[int] = []
 
-        if req_gpu_count > 0 and chosen_numa and gpu_numa_map:
-            chosen_set = set(chosen_numa)
-            ordered_gpu = sorted(
-                free_gpu,
-                key=lambda gid: (0 if (gid < len(gpu_numa_map) and gpu_numa_map[gid] in chosen_set) else 1, gid),
-            )
-            chosen_gpu = sorted(ordered_gpu[:req_gpu_count])
+        if req_numa_count > 0:
+            if req_numa_ids is not None:
+                chosen_numa = list(req_numa_ids)
+            elif req_gpu_count > 0 and gpu_numa_map:
+                gpu_count_on_numa = {
+                    nid: sum(1 for gid in free_gpu if gid < len(gpu_numa_map) and gpu_numa_map[gid] == nid)
+                    for nid in free_numa
+                }
+                ordered_numa = sorted(free_numa, key=lambda nid: (-gpu_count_on_numa.get(nid, 0), nid))
+                chosen_numa = sorted(ordered_numa[:req_numa_count])
+            else:
+                chosen_numa = free_numa[:req_numa_count]
+
+            if req_gpu_count > 0 and chosen_numa and gpu_numa_map:
+                chosen_set = set(chosen_numa)
+                ordered_gpu = sorted(
+                    free_gpu,
+                    key=lambda gid: (0 if (gid < len(gpu_numa_map) and gpu_numa_map[gid] in chosen_set) else 1, gid),
+                )
+                chosen_gpu = sorted(ordered_gpu[:req_gpu_count])
+            else:
+                chosen_gpu = free_gpu[:req_gpu_count]
         else:
-            chosen_gpu = free_gpu[:req_gpu_count]
+            # req_numa_count == 0
+            if req_gpu_count > 0 and allow_numa and gpu_numa_map:
+                allowed_idle_set = set(free_numa)
+                ordered_gpu = sorted(
+                    free_gpu,
+                    key=lambda gid: (0 if (gid < len(gpu_numa_map) and gpu_numa_map[gid] in allowed_idle_set) else 1, gid),
+                )
+                chosen_gpu = sorted(ordered_gpu[:req_gpu_count])
+            else:
+                chosen_gpu = free_gpu[:req_gpu_count]
+
+            if is_auto or (allow_numa is not None and len(allow_numa) > 0):
+                # 自主探索模式绝不允许无绑定跨全机裸跑：优先按白名单空闲 NUMA 绑定；若仅配置了 GPU 白名单则按所选 GPU 亲和 NUMA 绑定
+                if allow_numa is not None and len(allow_numa) > 0:
+                    chosen_numa = sorted(free_numa)
+                elif chosen_gpu and gpu_numa_map and srv["numa"]:
+                    affine = sorted(
+                        {
+                            gpu_numa_map[g]
+                            for g in chosen_gpu
+                            if 0 <= g < len(gpu_numa_map) and 0 <= gpu_numa_map[g] < len(srv["numa"])
+                        }
+                    )
+                    busy_affine = [
+                        nid
+                        for nid in affine
+                        if nid in occupied_numa or srv["numa"][nid].get("cpu", 0) >= cpu_thresh
+                    ]
+                    if busy_affine:
+                        return [], [], [f"GPU 亲和 NUMA {', '.join(str(x) for x in busy_affine)} 实时负载繁忙"]
+                    chosen_numa = affine
 
         return chosen_numa, chosen_gpu, []
 
     async def schedule_real_queues(self) -> int:
-        """检查真实 SSH 服务器的队首任务，资源齐备时启动远端编译与 tmux 执行。"""
+        """检查真实 SSH 服务器的队首任务：完全依据实时探测负载判定是否运行，上传/编译期间不预占资源。"""
+        if self.settings.is_demo:
+            return 0
         async with self._sched_lock:
-            configured_hosts = list_ssh_config_hosts()
             queued_rows = await self.db.fetch_all(
-                "SELECT * FROM runs WHERE state = '排队中' ORDER BY seq ASC"
+                "SELECT * FROM runs WHERE state = '排队中' AND cancel_requested = 0 ORDER BY seq ASC"
             )
             if not queued_rows:
                 return 0
@@ -442,20 +546,20 @@ class RunScheduler:
                 if srv_alias in seen_servers:
                     continue
                 seen_servers.add(srv_alias)
+                if job["id"] in self._inflight_launches:
+                    continue
 
                 srv_row = await self.db.fetch_one("SELECT * FROM servers WHERE alias = ?", (srv_alias,))
                 if srv_row is None or not srv_row["online"]:
                     continue
-                if self.settings.is_demo and srv_row["is_mock"] and srv_alias not in configured_hosts:
-                    continue
 
-                # 启动前刷新一次真实主机负载快照
+                # 实时探测主机当前真实 CPU/GPU 占用率
                 srv = await self.servers.probe_server(srv_alias)
                 if not srv["ready"]:
                     continue
                 bindings = await self.servers.get_running_bindings()
                 srv_bind = bindings.get(srv_alias, {"numa": {}, "gpu": {}})
-                chosen_numa, chosen_gpu, missing = self._select_topology_resources(
+                _, _, missing = self._select_topology_resources(
                     srv,
                     set(srv_bind["numa"].keys()),
                     set(srv_bind["gpu"].keys()),
@@ -466,28 +570,54 @@ class RunScheduler:
                     if wait_msg != job["binding_label"]:
                         async with self.db.transaction() as conn:
                             await conn.execute(
-                                "UPDATE runs SET binding_label = ? WHERE id = ?",
+                                "UPDATE runs SET binding_label = ? WHERE id = ? AND state = '排队中' AND cancel_requested = 0",
                                 (wait_msg, job["id"]),
                             )
                         self.events.publish("run.updated", {"id": job["id"], "state": "排队中"})
                     continue
 
-                await self._launch_remote_job(job, srv, chosen_numa, chosen_gpu)
-                launched += 1
+                launch_task = asyncio.create_task(
+                    self._prepare_and_launch_remote_job(job["id"], srv_alias, srv),
+                    name=f"launch-{job['id']}",
+                )
+                self._inflight_launches[job["id"]] = launch_task
+                try:
+                    if await launch_task:
+                        launched += 1
+                except asyncio.CancelledError:
+                    # 若是用户对该单任务发起 cancel_run，则仅中止该任务启动，继续调度其余主机
+                    current_task = asyncio.current_task()
+                    if current_task is not None and current_task.cancelled():
+                        raise
+                finally:
+                    self._inflight_launches.pop(job["id"], None)
             return launched
 
-    async def _launch_remote_job(
+    async def _is_launch_aborted(self, run_id: str) -> bool:
+        row = await self.db.fetch_one("SELECT state, cancel_requested FROM runs WHERE id = ?", (run_id,))
+        return row is None or row["state"] != "排队中" or bool(row["cancel_requested"])
+
+    async def _prepare_and_launch_remote_job(
         self,
-        job_row: dict[str, Any],
-        srv: dict[str, Any],
-        numa_ids: list[int],
-        gpu_ids: list[int],
-    ) -> None:
-        run_id = job_row["id"]
-        alias = srv["id"]
+        run_id: str,
+        alias: str,
+        initial_srv: dict[str, Any],
+    ) -> bool:
+        """第一阶段：不占机完成代码上传与远端编译；第二阶段：加锁复检取消状态与实时占用率，预检 numactl 后启动 tmux。"""
+        job_row = await self.db.fetch_one("SELECT * FROM runs WHERE id = ?", (run_id,))
+        if job_row is None or job_row["state"] != "排队中" or job_row["cancel_requested"]:
+            return False
+
         algo_row = await self.db.fetch_one("SELECT * FROM algorithms WHERE id = ?", (job_row["algo_id"],))
         if algo_row is None:
-            raise LabOpsError(404, f"找不到算法 {job_row['algo_id']}")
+            async with self._get_run_lock(run_id):
+                await self._finalize_run_locked(
+                    run_id,
+                    state="失败",
+                    exit_code=1,
+                    error_tail=f"[runner] 找不到算法 {job_row['algo_id']}",
+                )
+            return False
 
         version_dir = safe_workspace_path(
             self.workspace.root, "algos", job_row["algo_id"], "versions", job_row["version_id"]
@@ -496,45 +626,25 @@ class RunScheduler:
         lang = algo_row["lang"]
         build_hash = sha256_text(f"{lang}:{build_cmd}")[:10]
         remote_build_dir = f"{self.settings.remote_cache_root}/builds/{job_row['algo_id']}/{job_row['version_id']}-{build_hash}"
-        remote_run_dir = f"{self.settings.remote_cache_root}/runs/{run_id}"
-        tmux_session = f"labops-{run_id}"
-        binding_str = format_binding_label(numa_ids, gpu_ids)
-        now = int(time.time() * 1000)
+        quoted_build = self.ssh._quote_remote_dir(remote_build_dir)
 
-        # 先在数据库中登记占位与运行中状态
-        async with self.db.transaction() as conn:
-            await conn.execute(
-                """
-                UPDATE runs
-                SET state = '运行中', executed_server = ?, bound_numa_ids_json = ?, bound_gpu_ids_json = ?,
-                    binding_label = ?, tmux_session = ?, remote_run_dir = ?, started_at = ?
-                WHERE id = ?
-                """,
-                (
-                    alias,
-                    json.dumps(numa_ids),
-                    json.dumps(gpu_ids),
-                    binding_str,
-                    tmux_session,
-                    remote_run_dir,
-                    now,
-                    run_id,
-                ),
-            )
-        self.events.publish("run.updated", {"id": run_id, "state": "运行中"})
+        did_heavy_prep = False
+        build_log = ""
 
         try:
-            # 1. 检查或上传并编译版本缓存
-            quoted_build = self.ssh._quote_remote_dir(remote_build_dir)
             check_res = await self.ssh.exec_command(
                 alias,
                 f"test -f {quoted_build}/.ready && echo HIT || echo MISS",
                 timeout=15.0,
             )
             cache_hit = "HIT" in check_res.stdout_text
-            build_log = ""
             if not cache_hit:
+                did_heavy_prep = True
+                if await self._is_launch_aborted(run_id):
+                    return False
                 await self.ssh.push_directory(alias, version_dir, remote_build_dir, timeout=90.0)
+                if await self._is_launch_aborted(run_id):
+                    return False
                 if lang == "C++" and build_cmd:
                     compile_sh = (
                         f"set -e\ncd {quoted_build}\n"
@@ -546,142 +656,272 @@ class RunScheduler:
                         "tail -n 80 build.log || true\n"
                     )
                     comp_res = await self.ssh.run_script(alias, compile_sh, interpreter="bash -s", timeout=600.0)
+                    if await self._is_launch_aborted(run_id):
+                        return False
                     if comp_res.returncode != 0:
                         err_log = comp_res.stdout_text + "\n" + comp_res.stderr_text
-                        await self._finalize_run(
-                            run_id,
-                            state="失败",
-                            exit_code=comp_res.returncode,
-                            error_tail=f"[build] 远端编译失败\n{err_log[-1500:]}",
-                            build_log=err_log[-4000:],
-                        )
-                        return
+                        async with self._get_run_lock(run_id):
+                            await self._finalize_run_locked(
+                                run_id,
+                                state="失败",
+                                exit_code=comp_res.returncode,
+                                error_tail=f"[build] 远端编译失败\n{err_log[-1500:]}",
+                                build_log=err_log[-4000:],
+                            )
+                        return False
                     build_log = f"[runner] 首次在 {alias} 编译 {job_row['version_id']}\n$ {build_cmd}\n{comp_res.stdout_text[-2000:]}"
                 else:
                     await self.ssh.exec_command(alias, f"touch {quoted_build}/.ready", timeout=10.0)
-            else:
-                if lang == "C++":
-                    build_log = f"[runner] 命中服务器端编译缓存 ({remote_build_dir})"
-
-            # 2. 生成运行时 config.json 与 runner.sh，拉起 tmux
-            user_cfg = json.loads(job_row["config_json"] or "{}")
-            runtime_cfg = dict(user_cfg)
-            runtime_cfg.setdefault("dataset_path", job_row["dataset_server_path"])
-
-            quoted_run = self.ssh._quote_remote_dir(remote_run_dir)
-            cfg_path_expr = f"{remote_run_dir}/config.json"
-            out_path_expr = f"{remote_run_dir}/output"
-
-            launch_tpl = algo_row["launch_template"]
-            # 在 runner.sh 中使用展开后的绝对路径
-            cuda_env = ",".join(str(g) for g in gpu_ids) if gpu_ids else ""
-            numa_prefix = ""
-            if numa_ids:
-                nid_csv = ",".join(str(n) for n in numa_ids)
-                numa_prefix = f"if command -v numactl >/dev/null 2>&1; then NUMACTL_CMD='numactl --cpunodebind={nid_csv} --membind={nid_csv}'; else NUMACTL_CMD=''; fi"
-            else:
-                numa_prefix = "NUMACTL_CMD=''"
-
-            timeout_prefix = ""
-            if job_row["is_auto"] and job_row["timeout_min"]:
-                sec = int(job_row["timeout_min"]) * 60
-                timeout_prefix = f"timeout --signal=TERM --kill-after=15s {sec}s "
-
-            runner_sh = (
-                "#!/usr/bin/env bash\n"
-                "set -u\n"
-                f"RUN_DIR={quoted_run}\n"
-                f"BUILD_DIR={quoted_build}\n"
-                'mkdir -p "$RUN_DIR/output"\n'
-                f"export CUDA_VISIBLE_DEVICES={shlex.quote(cuda_env)}\n"
-                f"export LABOPS_DATASET_PATH={shlex.quote(job_row['dataset_server_path'])}\n"
-                f"export LABOPS_DATASET_NAME={shlex.quote(job_row['dataset_name'])}\n"
-                f"export LABOPS_RUN_ID={shlex.quote(run_id)}\n"
-                f"{numa_prefix}\n"
-                'cd "$BUILD_DIR"\n'
-                'CFG_FILE="$RUN_DIR/config.json"\n'
-                'OUT_DIR="$RUN_DIR/output"\n'
-            )
-            rendered_cmd = (
-                launch_tpl.replace("{config_path}", '"$CFG_FILE"')
-                .replace("{output_path}", '"$OUT_DIR"')
-                .replace("{dataset_path}", shlex.quote(job_row["dataset_server_path"]))
-            )
-            runner_sh += (
-                f"$NUMACTL_CMD {timeout_prefix}bash -c {shlex.quote(rendered_cmd)} > \"$RUN_DIR/stdout.log\" 2> \"$RUN_DIR/stderr.log\"\n"
-                "RC=$?\n"
-                'if [ "$RC" -ne 0 ]; then\n'
-                '  tail -n 60 "$RUN_DIR/stderr.log" "$RUN_DIR/stdout.log" > "$RUN_DIR/error.tail" 2>/dev/null || true\n'
-                "fi\n"
-                'echo "$RC" > "$RUN_DIR/exit_code.tmp" && mv "$RUN_DIR/exit_code.tmp" "$RUN_DIR/exit_code"\n'
-                "exit $RC\n"
-            )
-
-            empty_tmp = safe_workspace_path(self.workspace.root, ".labops", "tmp_empty")
-            empty_tmp.mkdir(parents=True, exist_ok=True)
-            await self.ssh.push_directory(
-                alias,
-                empty_tmp,
-                remote_run_dir,
-                extra_files={
-                    "config.json": (json.dumps(runtime_cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
-                    "runner.sh": runner_sh.encode("utf-8"),
-                },
-                timeout=30.0,
-            )
-
-            start_tmux_cmd = (
-                f"tmux kill-session -t {shlex.quote(tmux_session)} 2>/dev/null || true; "
-                f"tmux new-session -d -s {shlex.quote(tmux_session)} \"bash {quoted_run}/runner.sh\""
-            )
-            tmux_res = await self.ssh.exec_command(alias, start_tmux_cmd, timeout=20.0)
-            if tmux_res.returncode != 0:
-                await self._finalize_run(
-                    run_id,
-                    state="失败",
-                    exit_code=tmux_res.returncode,
-                    error_tail=f"[runner] 启动远端 tmux 会话失败：{tmux_res.stderr_text.strip()}",
-                    build_log=build_log,
-                )
-                return
-
-            if build_log:
-                async with self.db.transaction() as conn:
-                    await conn.execute("UPDATE runs SET build_log = ? WHERE id = ?", (build_log, run_id))
+            elif lang == "C++":
+                build_log = f"[runner] 命中服务器端编译缓存 ({remote_build_dir})"
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             msg = exc.message if isinstance(exc, LabOpsError) else str(exc)
-            await self._finalize_run(run_id, state="失败", exit_code=1, error_tail=f"[runner] {msg}")
+            async with self._get_run_lock(run_id):
+                if not await self._is_launch_aborted(run_id):
+                    await self._finalize_run_locked(run_id, state="失败", exit_code=1, error_tail=f"[runner] {msg}")
+            return False
+
+        # 第二阶段：进入与 cancel_run 互斥的启动临界区，复检取消、复测实时负载、预检 numactl/tmux 后正式启动
+        async with self._get_run_lock(run_id):
+            fresh_job = await self.db.fetch_one("SELECT * FROM runs WHERE id = ?", (run_id,))
+            if fresh_job is None or fresh_job["state"] != "排队中":
+                return False
+            if fresh_job["cancel_requested"]:
+                await self._finalize_run_locked(run_id, state="已取消", exit_code=None)
+                return False
+
+            try:
+                live_srv = await self.servers.probe_server(alias) if did_heavy_prep else initial_srv
+                if not live_srv["ready"]:
+                    async with self.db.transaction() as conn:
+                        await conn.execute(
+                            "UPDATE runs SET binding_label = '等待目标服务器恢复在线', build_log = COALESCE(?, build_log) "
+                            "WHERE id = ? AND state = '排队中'",
+                            (build_log or None, run_id),
+                        )
+                    return False
+
+                bindings = await self.servers.get_running_bindings()
+                srv_bind = bindings.get(alias, {"numa": {}, "gpu": {}})
+                numa_ids, gpu_ids, missing = self._select_topology_resources(
+                    live_srv,
+                    set(srv_bind["numa"].keys()),
+                    set(srv_bind["gpu"].keys()),
+                    fresh_job,
+                )
+                if missing:
+                    wait_msg = f"等待 {' 和 '.join(missing)}"
+                    async with self.db.transaction() as conn:
+                        await conn.execute(
+                            "UPDATE runs SET binding_label = ?, build_log = COALESCE(?, build_log) "
+                            "WHERE id = ? AND state = '排队中'",
+                            (wait_msg, build_log or None, run_id),
+                        )
+                    self.events.publish("run.updated", {"id": run_id, "state": "排队中"})
+                    return False
+
+                # 启动前严格验证远端 tmux / timeout / numactl 绑定能力，绝不静默降级无绑定运行
+                preflight_parts = ["command -v tmux >/dev/null 2>&1 || { echo '缺少 tmux' >&2; exit 21; }"]
+                if fresh_job["is_auto"] and fresh_job["timeout_min"]:
+                    preflight_parts.append("command -v timeout >/dev/null 2>&1 || { echo '缺少 coreutils timeout' >&2; exit 22; }")
+                nid_csv = ",".join(str(n) for n in numa_ids)
+                if numa_ids:
+                    preflight_parts.append(
+                        f"(command -v numactl >/dev/null 2>&1 && numactl --cpunodebind={nid_csv} --membind={nid_csv} true) "
+                        f"|| {{ echo '缺少 numactl 或无法绑定 NUMA ({nid_csv})' >&2; exit 23; }}"
+                    )
+                pre_res = await self.ssh.exec_command(alias, " && ".join(preflight_parts), timeout=15.0)
+                if pre_res.returncode != 0:
+                    reason = pre_res.stderr_text.strip() or f"环境预检退出码 {pre_res.returncode}"
+                    await self._finalize_run_locked(
+                        run_id,
+                        state="失败",
+                        exit_code=pre_res.returncode,
+                        error_tail=f"[runner] 远端执行环境或 NUMA 绑定预检失败：{reason}",
+                        build_log=build_log or None,
+                    )
+                    return False
+
+                remote_run_dir = f"{self.settings.remote_cache_root}/runs/{self._ws_namespace}/{run_id}"
+                tmux_session = f"labops-{self._ws_namespace}-{run_id}"
+                quoted_run = self.ssh._quote_remote_dir(remote_run_dir)
+
+                user_cfg = json.loads(fresh_job["config_json"] or "{}")
+                runtime_cfg = dict(user_cfg)
+                runtime_cfg.setdefault("dataset_path", fresh_job["dataset_server_path"])
+
+                launch_tpl = algo_row["launch_template"]
+                cuda_env = ",".join(str(g) for g in gpu_ids) if gpu_ids else ""
+                numa_exec = f"numactl --cpunodebind={nid_csv} --membind={nid_csv} " if numa_ids else ""
+                timeout_exec = ""
+                if fresh_job["is_auto"] and fresh_job["timeout_min"]:
+                    sec = int(fresh_job["timeout_min"]) * 60
+                    timeout_exec = f"timeout --signal=TERM --kill-after=15s {sec}s "
+
+                rendered_cmd = (
+                    launch_tpl.replace("{config_path}", '"$CFG_FILE"')
+                    .replace("{output_path}", '"$OUT_DIR"')
+                    .replace("{dataset_path}", shlex.quote(fresh_job["dataset_server_path"]))
+                )
+                runner_sh = (
+                    "#!/usr/bin/env bash\n"
+                    "set -u\n"
+                    f"RUN_DIR={quoted_run}\n"
+                    f"BUILD_DIR={quoted_build}\n"
+                    'mkdir -p "$RUN_DIR/output"\n'
+                    'echo "$$" > "$RUN_DIR/runner.pid"\n'
+                    f"export CUDA_VISIBLE_DEVICES={shlex.quote(cuda_env)}\n"
+                    f"export LABOPS_DATASET_PATH={shlex.quote(fresh_job['dataset_server_path'])}\n"
+                    f"export LABOPS_DATASET_NAME={shlex.quote(fresh_job['dataset_name'])}\n"
+                    f"export LABOPS_RUN_ID={shlex.quote(run_id)}\n"
+                    'cd "$BUILD_DIR"\n'
+                    'CFG_FILE="$RUN_DIR/config.json"\n'
+                    'OUT_DIR="$RUN_DIR/output"\n'
+                    f"{numa_exec}{timeout_exec}bash -c {shlex.quote(rendered_cmd)} > \"$RUN_DIR/stdout.log\" 2> \"$RUN_DIR/stderr.log\"\n"
+                    "RC=$?\n"
+                    'if [ "$RC" -ne 0 ]; then\n'
+                    '  tail -n 60 "$RUN_DIR/stderr.log" "$RUN_DIR/stdout.log" > "$RUN_DIR/error.tail" 2>/dev/null || true\n'
+                    "fi\n"
+                    'echo "$RC" > "$RUN_DIR/exit_code.tmp" && mv "$RUN_DIR/exit_code.tmp" "$RUN_DIR/exit_code"\n'
+                    "exit $RC\n"
+                )
+
+                empty_tmp = safe_workspace_path(self.workspace.root, ".labops", "tmp_empty")
+                empty_tmp.mkdir(parents=True, exist_ok=True)
+                await self.ssh.push_directory(
+                    alias,
+                    empty_tmp,
+                    remote_run_dir,
+                    extra_files={
+                        "config.json": (json.dumps(runtime_cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                        "runner.sh": runner_sh.encode("utf-8"),
+                    },
+                    timeout=30.0,
+                )
+
+                start_tmux_cmd = (
+                    f"tmux kill-session -t {shlex.quote(tmux_session)} 2>/dev/null || true; "
+                    f"tmux new-session -d -s {shlex.quote(tmux_session)} \"bash {quoted_run}/runner.sh\""
+                )
+                tmux_res = await self.ssh.exec_command(alias, start_tmux_cmd, timeout=20.0)
+                if tmux_res.returncode != 0:
+                    await self._finalize_run_locked(
+                        run_id,
+                        state="失败",
+                        exit_code=tmux_res.returncode,
+                        error_tail=f"[runner] 启动远端 tmux 会话失败：{tmux_res.stderr_text.strip()}",
+                        build_log=build_log or None,
+                    )
+                    return False
+
+                now_ms = int(time.time() * 1000)
+                binding_str = format_binding_label(numa_ids, gpu_ids)
+                async with self.db.transaction() as conn:
+                    # 一旦远端 tmux 已成功拉起，必须如实登记「运行中」与会话信息；
+                    # 若并发期间 cancel_requested 已置 1，释放锁后将由 cancel_run 或巡检协程执行带退出确认的终止流程
+                    cur = await conn.execute(
+                        """
+                        UPDATE runs
+                        SET state = '运行中', executed_server = ?, bound_numa_ids_json = ?, bound_gpu_ids_json = ?,
+                            binding_label = ?, tmux_session = ?, remote_run_dir = ?,
+                            build_log = COALESCE(?, build_log), started_at = ?
+                        WHERE id = ? AND state = '排队中'
+                        """,
+                        (
+                            alias,
+                            json.dumps(numa_ids),
+                            json.dumps(gpu_ids),
+                            binding_str,
+                            tmux_session,
+                            remote_run_dir,
+                            build_log or None,
+                            now_ms,
+                            run_id,
+                        ),
+                    )
+                    updated_count = cur.rowcount
+
+                if updated_count == 0:
+                    await self._kill_remote_tmux_verified(alias, tmux_session, remote_run_dir)
+                    return False
+
+                after_launch = await self.db.fetch_one("SELECT cancel_requested FROM runs WHERE id = ?", (run_id,))
+                if after_launch and after_launch["cancel_requested"]:
+                    if await self._kill_remote_tmux_verified(alias, tmux_session, remote_run_dir):
+                        await self._finalize_run_locked(run_id, state="已取消", exit_code=None)
+                    return False
+
+                self.events.publish("run.updated", {"id": run_id, "state": "运行中"})
+                return True
+            except Exception as exc:
+                msg = exc.message if isinstance(exc, LabOpsError) else str(exc)
+                await self._finalize_run_locked(
+                    run_id,
+                    state="失败",
+                    exit_code=1,
+                    error_tail=f"[runner] {msg}",
+                    build_log=build_log or None,
+                )
+                return False
 
     async def _recover_active_remote_runs(self) -> None:
         await self.poll_active_remote_runs()
 
     async def poll_active_remote_runs(self) -> None:
-        configured_hosts = list_ssh_config_hosts()
+        if self.settings.is_demo:
+            return
         active_rows = await self.db.fetch_all("SELECT * FROM runs WHERE state = '运行中'")
         for row in active_rows:
+            run_id = row["id"]
             srv_alias = row["executed_server"] or row["target_server"]
-            srv_db = await self.db.fetch_one("SELECT is_mock FROM servers WHERE alias = ?", (srv_alias,))
-            if self.settings.is_demo and srv_db and srv_db["is_mock"] and srv_alias not in configured_hosts:
-                continue
             remote_dir = row["remote_run_dir"]
             tmux_session = row["tmux_session"]
             if not remote_dir or not tmux_session:
                 continue
 
             now_ms = int(time.time() * 1000)
-            if row["is_auto"] and row["timeout_min"] and row["started_at"]:
-                elapsed_s = (now_ms - row["started_at"]) / 1000.0
-                if elapsed_s > row["timeout_min"] * 60 + 10:
-                    await self._kill_remote_tmux(srv_alias, tmux_session)
-                    await self._finalize_run(
-                        row["id"],
-                        state="失败",
-                        exit_code=124,
-                        error_tail="[runner] 超过自主探索单任务超时上限",
+            timed_out_now = bool(
+                row["is_auto"]
+                and row["timeout_min"]
+                and row["started_at"]
+                and (now_ms - row["started_at"]) / 1000.0 > row["timeout_min"] * 60 + 10
+            )
+            if timed_out_now and row["stop_reason"] != "timeout":
+                async with self.db.transaction() as conn:
+                    await conn.execute(
+                        "UPDATE runs SET cancel_requested = 1, stop_reason = 'timeout', "
+                        "binding_label = '超时终止远端进程中…' WHERE id = ? AND state = '运行中'",
+                        (run_id,),
                     )
-                    if self._on_auto_timeout:
-                        await self._on_auto_timeout(row["id"])
+                row = await self.db.fetch_one("SELECT * FROM runs WHERE id = ?", (run_id,)) or row
+                if self._on_auto_timeout:
+                    await self._on_auto_timeout(run_id)
+
+            # 对所有请求了取消或超时的任务，必须确认远端进程真正退出后才允许进入终态并释放资源
+            if row["cancel_requested"]:
+                confirmed = await self._kill_remote_tmux_verified(srv_alias, tmux_session, remote_dir)
+                if not confirmed:
                     continue
+                async with self._get_run_lock(run_id):
+                    latest = await self.db.fetch_one("SELECT * FROM runs WHERE id = ?", (run_id,))
+                    if latest and latest["state"] == "运行中":
+                        if latest["stop_reason"] == "timeout":
+                            await self._finalize_run_locked(
+                                run_id,
+                                state="失败",
+                                exit_code=124,
+                                error_tail="[runner] 超过自主探索单任务超时上限",
+                            )
+                        else:
+                            await self._finalize_run_locked(
+                                run_id,
+                                state="已取消",
+                                exit_code=None,
+                                override_elapsed_sec=None,
+                            )
+                continue
 
             quoted_run = self.ssh._quote_remote_dir(remote_dir)
             check_cmd = (
@@ -718,6 +958,7 @@ class RunScheduler:
         remote_dir = row["remote_run_dir"]
         local_run_dir = safe_workspace_path(self.workspace.root, "runs", run_id)
         local_run_dir.mkdir(parents=True, exist_ok=True)
+        pull_error_note = ""
         if remote_dir:
             try:
                 await self.ssh.pull_directory_items(
@@ -726,14 +967,20 @@ class RunScheduler:
                     ["output", "error.tail", "stdout.log", "stderr.log"],
                     local_run_dir,
                     timeout=90.0,
+                    max_compressed_bytes=self.settings.max_pull_compressed_bytes,
+                    max_extracted_bytes=self.settings.max_pull_extracted_bytes,
+                    max_single_file_bytes=self.settings.max_pull_single_file_bytes,
+                    max_files=self.settings.max_pull_files,
                 )
-            except LabOpsError:
-                pass
+            except LabOpsError as exc:
+                pull_error_note = f"[collector] {exc.message}"
 
         err_tail = ""
         err_file = local_run_dir / "error.tail"
         if err_file.is_file():
             err_tail = err_file.read_text(encoding="utf-8", errors="replace").strip()
+        if pull_error_note:
+            err_tail = f"{pull_error_note}\n{err_tail}".strip()
         if exit_code == 124 and row["is_auto"]:
             err_tail = "[runner] 超过自主探索单任务超时上限\n" + err_tail
         elif exit_code != 0 and not err_tail:
@@ -748,15 +995,16 @@ class RunScheduler:
         except LabOpsError:
             pass
 
-        final_state = "已完成" if exit_code == 0 else "失败"
-        await self._finalize_run(
-            run_id,
-            state=final_state,
-            exit_code=exit_code,
-            metrics=metrics_summary,
-            artifacts=artifacts_map,
-            error_tail=err_tail.strip(),
-        )
+        final_state = "已完成" if (exit_code == 0 and not pull_error_note) else "失败"
+        async with self._get_run_lock(run_id):
+            await self._finalize_run_locked(
+                run_id,
+                state=final_state,
+                exit_code=exit_code if final_state == "已完成" else (exit_code or 1),
+                metrics=metrics_summary,
+                artifacts=artifacts_map,
+                error_tail=err_tail.strip(),
+            )
         if exit_code == 124 and row["is_auto"] and self._on_auto_timeout:
             await self._on_auto_timeout(run_id)
 
@@ -772,19 +1020,59 @@ class RunScheduler:
         build_log: str | None = None,
         override_elapsed_sec: float | None = None,
     ) -> dict[str, Any]:
+        async with self._get_run_lock(run_id):
+            return await self._finalize_run_locked(
+                run_id,
+                state=state,
+                exit_code=exit_code,
+                metrics=metrics,
+                artifacts=artifacts,
+                error_tail=error_tail,
+                build_log=build_log,
+                override_elapsed_sec=override_elapsed_sec,
+            )
+
+    async def _finalize_run_locked(
+        self,
+        run_id: str,
+        *,
+        state: str,
+        exit_code: int | None = None,
+        metrics: dict[str, Any] | None = None,
+        artifacts: dict[str, Any] | None = None,
+        error_tail: str = "",
+        build_log: str | None = None,
+        override_elapsed_sec: float | None = None,
+    ) -> dict[str, Any]:
         row = await self.db.fetch_one("SELECT * FROM runs WHERE id = ?", (run_id,))
         if row is None:
             raise LabOpsError(404, f"找不到运行 {run_id}")
+        # 严格保护终态幂等性：绝不允许并发轮询或异常回调覆盖已落定的终态
+        if row["state"] in TERMINAL_STATES:
+            return self.serialize_run_row(row)
+
+        effective_state = state
+        effective_exit_code = exit_code
+        effective_error = error_tail
+        if row["cancel_requested"]:
+            if row["stop_reason"] == "timeout":
+                effective_state = "失败"
+                effective_exit_code = 124
+                if "[runner] 超过自主探索单任务超时上限" not in effective_error:
+                    effective_error = ("[runner] 超过自主探索单任务超时上限\n" + effective_error).strip()
+            elif row["stop_reason"] == "cancel":
+                effective_state = "已取消"
+                effective_exit_code = None
 
         now_ms = int(time.time() * 1000)
         elapsed_sec = override_elapsed_sec
-        if elapsed_sec is None and row["started_at"]:
+        if elapsed_sec is None and row["started_at"] and effective_state != "已取消":
             elapsed_sec = max(1.0, (now_ms - row["started_at"]) / 1000.0)
         elapsed_str = format_elapsed(elapsed_sec) if elapsed_sec is not None else "—"
         date_str = time.strftime("%m-%d %H:%M", time.localtime(now_ms / 1000))
 
         async with self.db.transaction() as conn:
-            await conn.execute(
+            cur = await conn.execute(
                 """
                 UPDATE runs
                 SET state = ?, exit_code = ?, metrics_json = COALESCE(?, metrics_json),
@@ -792,15 +1080,15 @@ class RunScheduler:
                     error_tail = CASE WHEN ? != '' THEN ? ELSE error_tail END,
                     build_log = COALESCE(?, build_log),
                     elapsed_sec = ?, elapsed_label = ?, date_label = ?, finished_at = ?
-                WHERE id = ?
+                WHERE id = ? AND state IN ('排队中', '运行中')
                 """,
                 (
-                    state,
-                    exit_code,
+                    effective_state,
+                    effective_exit_code,
                     json.dumps(metrics, ensure_ascii=False) if metrics is not None else None,
                     json.dumps(artifacts, ensure_ascii=False) if artifacts is not None else None,
-                    error_tail,
-                    error_tail,
+                    effective_error,
+                    effective_error,
                     build_log,
                     elapsed_sec,
                     elapsed_str,
@@ -809,12 +1097,14 @@ class RunScheduler:
                     run_id,
                 ),
             )
+            changed = cur.rowcount
 
         updated = await self.db.fetch_one("SELECT * FROM runs WHERE id = ?", (run_id,))
         assert updated is not None
-        self._write_local_run_archive_files(updated)
-        self.events.publish("run.updated", {"id": run_id, "state": state})
-        self.wake()
+        if changed > 0:
+            self._write_local_run_archive_files(updated)
+            self.events.publish("run.updated", {"id": run_id, "state": updated["state"]})
+            self.wake()
         return self.serialize_run_row(updated)
 
     def _write_local_run_archive_files(self, row: dict[str, Any]) -> None:
@@ -848,17 +1138,51 @@ class RunScheduler:
         if row["error_tail"]:
             write_text_lf(run_dir / "error.log", row["error_tail"] + "\n")
 
-    async def _kill_remote_tmux(self, alias: str, tmux_session: str) -> None:
+    async def _kill_remote_tmux_verified(
+        self,
+        alias: str,
+        tmux_session: str,
+        remote_run_dir: str | None = None,
+    ) -> bool:
+        """终止远端 tmux 会话与关联进程组，并显式验证会话及进程已彻底退出；失败返回 False。"""
+        quoted_sess = shlex.quote(tmux_session)
+        pid_file_part = ""
+        if remote_run_dir:
+            quoted_run = self.ssh._quote_remote_dir(remote_run_dir)
+            pid_file_part = f'if [ -f {quoted_run}/runner.pid ]; then RUNNER_PID=$(cat {quoted_run}/runner.pid 2>/dev/null || true); else RUNNER_PID=""; fi; '
+        else:
+            pid_file_part = 'RUNNER_PID=""; '
+
         kill_cmd = (
-            f"PANE_PID=$(tmux list-panes -t {shlex.quote(tmux_session)} -F '#{{pane_pid}}' 2>/dev/null | head -n 1); "
-            'if [ -n "$PANE_PID" ]; then kill -TERM -"$PANE_PID" 2>/dev/null || kill -TERM "$PANE_PID" 2>/dev/null || true; sleep 1; '
-            'kill -KILL -"$PANE_PID" 2>/dev/null || true; fi; '
-            f"tmux kill-session -t {shlex.quote(tmux_session)} 2>/dev/null || true"
+            f"{pid_file_part}"
+            f"PANE_PID=$(tmux list-panes -t {quoted_sess} -F '#{{pane_pid}}' 2>/dev/null | head -n 1 || true); "
+            'for P in $PANE_PID $RUNNER_PID; do '
+            '  [ -n "$P" ] && { kill -TERM -"$P" 2>/dev/null || kill -TERM "$P" 2>/dev/null || true; }; '
+            "done; "
+            'for _ in 1 2 3 4 5; do '
+            '  ALIVE=0; '
+            '  for P in $PANE_PID $RUNNER_PID; do '
+            '    if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then ALIVE=1; fi; '
+            '  done; '
+            '  [ "$ALIVE" -eq 0 ] && break; '
+            '  sleep 0.2; '
+            'done; '
+            'for P in $PANE_PID $RUNNER_PID; do '
+            '  [ -n "$P" ] && { kill -KILL -"$P" 2>/dev/null || kill -KILL "$P" 2>/dev/null || true; }; '
+            "done; "
+            f"tmux kill-session -t {quoted_sess} 2>/dev/null || true; "
+            "STILL_ALIVE=0; "
+            f"if tmux has-session -t {quoted_sess} 2>/dev/null; then STILL_ALIVE=1; fi; "
+            'for P in $PANE_PID $RUNNER_PID; do '
+            '  if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then STILL_ALIVE=1; fi; '
+            'done; '
+            'if [ "$STILL_ALIVE" -eq 0 ]; then echo LABOPS_STOP_CONFIRMED; else echo LABOPS_STOP_PENDING; exit 1; fi'
         )
         try:
-            await self.ssh.exec_command(alias, kill_cmd, timeout=12.0)
+            res = await self.ssh.exec_command(alias, kill_cmd, timeout=15.0)
         except LabOpsError:
-            pass
+            return False
+        return res.returncode == 0 and "LABOPS_STOP_CONFIRMED" in res.stdout_text
 
     async def cancel_run(self, run_id: str) -> dict[str, Any]:
         row = await self.db.fetch_one("SELECT * FROM runs WHERE id = ?", (run_id,))
@@ -867,17 +1191,70 @@ class RunScheduler:
         if row["state"] not in ("排队中", "运行中"):
             raise LabOpsError(409, "只能取消排队中或运行中的任务。")
 
-        configured_hosts = list_ssh_config_hosts()
-        if row["state"] == "运行中" and row["tmux_session"]:
-            srv_alias = row["executed_server"] or row["target_server"]
-            srv_db = await self.db.fetch_one("SELECT is_mock FROM servers WHERE alias = ?", (srv_alias,))
-            if not (self.settings.is_demo and srv_db and srv_db["is_mock"] and srv_alias not in configured_hosts):
-                await self._kill_remote_tmux(srv_alias, row["tmux_session"])
+        # 先持久化取消意图，并打断可能正在执行上传/编译但尚未加锁启动 tmux 的准备协程
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE runs SET cancel_requested = 1, stop_reason = COALESCE(stop_reason, 'cancel') "
+                "WHERE id = ? AND state IN ('排队中', '运行中')",
+                (run_id,),
+            )
+        inflight = self._inflight_launches.get(run_id)
+        if inflight is not None and not inflight.done() and not self._get_run_lock(run_id).locked():
+            inflight.cancel()
+            await asyncio.gather(inflight, return_exceptions=True)
 
-        if self.settings.is_demo and run_id == "RUN-108":
-            await self._release_demo_run108_load()
+        async with self._get_run_lock(run_id):
+            latest = await self.db.fetch_one("SELECT * FROM runs WHERE id = ?", (run_id,))
+            if latest is None:
+                raise LabOpsError(404, f"找不到运行记录 {run_id}。")
+            if latest["state"] not in ("排队中", "运行中"):
+                if latest["state"] == "已取消":
+                    return self.serialize_run_row(latest)
+                raise LabOpsError(409, "任务已进入终态，无法取消。")
 
-        return await self._finalize_run(run_id, state="已取消", exit_code=None, override_elapsed_sec=None)
+            if latest["state"] == "排队中":
+                return await self._finalize_run_locked(
+                    run_id,
+                    state="已取消",
+                    exit_code=None,
+                    override_elapsed_sec=None,
+                )
+
+            # state == '运行中'
+            if self.settings.is_demo:
+                await self._adjust_demo_server_load(latest, release=True)
+                return await self._finalize_run_locked(
+                    run_id,
+                    state="已取消",
+                    exit_code=None,
+                    override_elapsed_sec=None,
+                )
+
+            srv_alias = latest["executed_server"] or latest["target_server"]
+            if latest["tmux_session"]:
+                async with self.db.transaction() as conn:
+                    await conn.execute(
+                        "UPDATE runs SET binding_label = '正在终止远端进程…' WHERE id = ? AND state = '运行中'",
+                        (run_id,),
+                    )
+                confirmed = await self._kill_remote_tmux_verified(
+                    srv_alias,
+                    latest["tmux_session"],
+                    latest["remote_run_dir"],
+                )
+                if not confirmed:
+                    self.events.publish("run.updated", {"id": run_id, "state": "运行中"})
+                    raise LabOpsError(
+                        502,
+                        f"暂无法确认远端主机 {srv_alias} 上的任务进程已退出，已保持资源占用并在后台持续重试终止。",
+                    )
+
+            return await self._finalize_run_locked(
+                run_id,
+                state="已取消",
+                exit_code=None,
+                override_elapsed_sec=None,
+            )
 
     async def delete_run(self, run_id: str) -> None:
         row = await self.db.fetch_one("SELECT * FROM runs WHERE id = ?", (run_id,))
@@ -890,29 +1267,54 @@ class RunScheduler:
             await asyncio.to_thread(safe_rmtree, run_dir)
         async with self.db.transaction() as conn:
             await conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+        self._run_locks.pop(run_id, None)
         self.events.publish("run.updated", {"deleted": run_id})
 
-    async def _release_demo_run108_load(self) -> None:
-        srv_row = await self.db.fetch_one("SELECT * FROM servers WHERE alias = 'gpu-a100-01'")
-        if srv_row and srv_row["is_mock"]:
-            topo = json.loads(srv_row["topology_json"] or "{}")
-            if topo.get("gpuBusy"):
-                topo["gpuBusy"][0] = 3
-            if topo.get("gpuMemory"):
-                topo["gpuMemory"][0]["used"] = 1
-            if topo.get("numa"):
-                topo["numa"][0]["cpu"] = 11
-            async with self.db.transaction() as conn:
-                await conn.execute(
-                    "UPDATE servers SET topology_json = ? WHERE alias = 'gpu-a100-01'",
-                    (json.dumps(topo, ensure_ascii=False),),
-                )
+    async def _adjust_demo_server_load(
+        self,
+        run_row: dict[str, Any],
+        *,
+        release: bool,
+        numa_ids: list[int] | None = None,
+        gpu_ids: list[int] | None = None,
+    ) -> None:
+        """在演示沙箱中同步模拟节点的实时 CPU/GPU 占用率，使演示调度同样由实时占用率驱动。"""
+        srv_alias = run_row.get("executed_server") or run_row.get("target_server")
+        if not srv_alias:
+            return
+        srv_row = await self.db.fetch_one("SELECT * FROM servers WHERE alias = ?", (srv_alias,))
+        if not srv_row:
+            return
+        topo = json.loads(srv_row["topology_json"] or "{}")
+        n_ids = numa_ids if numa_ids is not None else json.loads(run_row.get("bound_numa_ids_json") or "[]")
+        g_ids = gpu_ids if gpu_ids is not None else json.loads(run_row.get("bound_gpu_ids_json") or "[]")
+
+        numa_list = topo.get("numa") or []
+        for nid in n_ids:
+            if 0 <= int(nid) < len(numa_list):
+                numa_list[int(nid)]["cpu"] = 11 if release else max(58, int(numa_list[int(nid)].get("cpu", 10)))
+
+        gpu_busy = topo.get("gpuBusy") or []
+        gpu_mem = topo.get("gpuMemory") or []
+        for gid in g_ids:
+            idx = int(gid)
+            if 0 <= idx < len(gpu_busy):
+                gpu_busy[idx] = 3 if release else max(82, int(gpu_busy[idx]))
+            if 0 <= idx < len(gpu_mem) and isinstance(gpu_mem[idx], dict):
+                cap = int(gpu_mem[idx].get("capacity", 80))
+                gpu_mem[idx]["used"] = 1 if release else min(cap, max(16, int(gpu_mem[idx].get("used", 1))))
+
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "UPDATE servers SET topology_json = ? WHERE alias = ?",
+                (json.dumps(topo, ensure_ascii=False), srv_row["alias"]),
+            )
 
     async def advance_simulation_step(self) -> dict[str, Any]:
-        """推进模拟调度（仅在独立演示沙箱模式下可用）。"""
+        """推进模拟调度（仅在独立演示沙箱模式下可用，100% 物理隔离，绝不触发真实 SSH 队列）。"""
         if not self.settings.is_demo:
             raise LabOpsError(403, "正式工作区不支持模拟调度，请切换至演示沙箱体验。")
-        configured_hosts = list_ssh_config_hosts()
+
         running_rows = await self.db.fetch_all("SELECT * FROM runs WHERE state = '运行中' ORDER BY seq ASC")
         archived_count = 0
         tripped_run_id: str | None = None
@@ -924,10 +1326,6 @@ class RunScheduler:
         }
 
         for r in running_rows:
-            srv_alias = r["executed_server"] or r["target_server"]
-            srv_db = await self.db.fetch_one("SELECT is_mock FROM servers WHERE alias = ?", (srv_alias,))
-            if not (srv_db and srv_db["is_mock"] and srv_alias not in configured_hosts):
-                continue
             timed_out = bool(r["is_auto"] and r["timeout_min"] and int(r["timeout_min"]) * 60 < 266)
             if timed_out:
                 await self._finalize_run(
@@ -956,15 +1354,16 @@ class RunScheduler:
                     artifacts=artifacts,
                     override_elapsed_sec=266.0,
                 )
-            if r["id"] == "RUN-108":
-                await self._release_demo_run108_load()
+            await self._adjust_demo_server_load(r, release=True)
             archived_count += 1
 
         if tripped_run_id and self._on_auto_timeout:
             await self._on_auto_timeout(tripped_run_id)
 
-        # 检查每个目标服务器的队首任务
-        queued_rows = await self.db.fetch_all("SELECT * FROM runs WHERE state = '排队中' ORDER BY seq ASC")
+        # 检查每个模拟服务器的队首任务（按实时模拟占用率判定是否可启动）
+        queued_rows = await self.db.fetch_all(
+            "SELECT * FROM runs WHERE state = '排队中' AND cancel_requested = 0 ORDER BY seq ASC"
+        )
         bindings = await self.servers.get_running_bindings()
         seen_hosts: set[str] = set()
         launched_count = 0
@@ -978,8 +1377,6 @@ class RunScheduler:
             srv_row = await self.db.fetch_one("SELECT * FROM servers WHERE alias = ? AND online = 1", (srv_alias,))
             if srv_row is None:
                 continue
-            if not (srv_row["is_mock"] and srv_alias not in configured_hosts):
-                continue
 
             srv = self.servers.serialize_server_row(srv_row)
             srv_bind = bindings.get(srv_alias, {"numa": {}, "gpu": {}})
@@ -992,7 +1389,10 @@ class RunScheduler:
             if missing:
                 wait_msg = f"等待 {' 和 '.join(missing)}"
                 async with self.db.transaction() as conn:
-                    await conn.execute("UPDATE runs SET binding_label = ? WHERE id = ?", (wait_msg, job["id"]))
+                    await conn.execute(
+                        "UPDATE runs SET binding_label = ? WHERE id = ? AND state = '排队中'",
+                        (wait_msg, job["id"]),
+                    )
                 continue
 
             algo_row = await self.db.fetch_one("SELECT * FROM algorithms WHERE id = ?", (job["algo_id"],))
@@ -1010,12 +1410,12 @@ class RunScheduler:
 
             binding_str = format_binding_label(chosen_numa, chosen_gpu)
             async with self.db.transaction() as conn:
-                await conn.execute(
+                cur = await conn.execute(
                     """
                     UPDATE runs
                     SET state = '运行中', executed_server = ?, bound_numa_ids_json = ?, bound_gpu_ids_json = ?,
                         binding_label = ?, build_log = COALESCE(?, build_log), started_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND state = '排队中' AND cancel_requested = 0
                     """,
                     (
                         srv_alias,
@@ -1027,6 +1427,15 @@ class RunScheduler:
                         job["id"],
                     ),
                 )
+                if cur.rowcount == 0:
+                    continue
+
+            await self._adjust_demo_server_load(
+                job,
+                release=False,
+                numa_ids=chosen_numa,
+                gpu_ids=chosen_gpu,
+            )
             srv_bind_entry = bindings.setdefault(srv_alias, {"numa": {}, "gpu": {}})
             for nid in chosen_numa:
                 srv_bind_entry["numa"][nid] = job["id"]
@@ -1034,18 +1443,15 @@ class RunScheduler:
                 srv_bind_entry["gpu"][gid] = job["id"]
             launched_count += 1
 
-        real_launched = await self.schedule_real_queues()
-        total_launched = launched_count + real_launched
-
         if tripped_run_id:
             message = "单任务已达到超时上限，系统切回审阅模式。"
-        elif archived_count or total_launched:
-            message = f"已归档 {archived_count} 项，已启动 {total_launched} 项"
+        elif archived_count or launched_count:
+            message = f"已归档 {archived_count} 项，已启动 {launched_count} 项"
         else:
             message = "暂无满足空闲阈值的排队任务"
 
-        self.events.publish("run.updated", {"archived": archived_count, "launched": total_launched})
-        return {"message": message, "archived": archived_count, "launched": total_launched}
+        self.events.publish("run.updated", {"archived": archived_count, "launched": launched_count})
+        return {"message": message, "archived": archived_count, "launched": launched_count}
 
     async def refresh_run_output_from_disk(self, run_id: str) -> dict[str, Any]:
         row = await self.db.fetch_one("SELECT * FROM runs WHERE id = ?", (run_id,))

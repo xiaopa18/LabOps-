@@ -1,6 +1,7 @@
 import { computed, reactive, ref } from 'vue';
 import { defineStore } from 'pinia';
 import { apiRequest, setActiveApiEnv } from '@/api/client';
+import { tr, translateBackendMessage, useI18n } from '@/i18n';
 import type {
   AlgorithmItem,
   BootstrapResponse,
@@ -118,7 +119,10 @@ export const useLabOpsStore = defineStore('labops', () => {
       const data = await apiRequest<BootstrapResponse>('/bootstrap');
       applyBootstrap(data);
     } catch (err) {
-      connectionError.value = err instanceof Error ? err.message : '无法连接本地工作区后端服务。';
+      connectionError.value =
+        err instanceof Error
+          ? err.message
+          : tr('无法连接本地工作区后端服务。', 'Unable to connect to local workspace backend service.');
     }
   }
 
@@ -135,7 +139,7 @@ export const useLabOpsStore = defineStore('labops', () => {
       for (const k of Object.keys(draftSessions)) delete draftSessions[k];
       applyBootstrap(data);
       reconnectEvents();
-      notify('已进入独立演示沙箱 (demo_workspace/)');
+      notify(tr('已进入独立演示沙箱 (demo_workspace/)', 'Entered isolated demo sandbox (demo_workspace/)'));
     } finally {
       switchingEnv.value = false;
     }
@@ -153,7 +157,7 @@ export const useLabOpsStore = defineStore('labops', () => {
       for (const k of Object.keys(draftSessions)) delete draftSessions[k];
       applyBootstrap(data);
       reconnectEvents();
-      notify('演示沙箱数据已重置为初始状态');
+      notify(tr('演示沙箱数据已重置为初始状态', 'Demo sandbox reset to initial state'));
     } finally {
       switchingEnv.value = false;
     }
@@ -168,7 +172,12 @@ export const useLabOpsStore = defineStore('labops', () => {
       const data = await apiRequest<BootstrapResponse>('/bootstrap', { envOverride: 'prod' });
       applyBootstrap(data);
       reconnectEvents();
-      notify('已退出模拟沙箱，回到正式工作区 (exp_workspace/)');
+      notify(
+        tr(
+          '已退出模拟沙箱，回到正式工作区 (exp_workspace/)',
+          'Exited demo sandbox; back to production workspace (exp_workspace/)',
+        ),
+      );
     } finally {
       switchingEnv.value = false;
     }
@@ -192,7 +201,8 @@ export const useLabOpsStore = defineStore('labops', () => {
       scannedAt.value = res.scannedAt;
       connectionError.value = '';
     } catch (err) {
-      connectionError.value = err instanceof Error ? err.message : '刷新工作区失败。';
+      connectionError.value =
+        err instanceof Error ? err.message : tr('刷新工作区失败。', 'Failed to refresh workspace.');
     } finally {
       if (manual) scanningFolder.value = false;
     }
@@ -345,10 +355,20 @@ export const useLabOpsStore = defineStore('labops', () => {
 
   const folderStatusLabel = computed(() => {
     if (connectionError.value) return '';
-    if (!scannedAt.value) return `正在连接 ${workspaceLabel.value}`;
-    const t = new Date(scannedAt.value).toLocaleTimeString('zh-CN', { hour12: false });
-    return `${workspaceLabel.value} · 自动扫描 · ${t}`;
+    if (!scannedAt.value) {
+      return tr(`正在连接 ${workspaceLabel.value}`, `Connecting to ${workspaceLabel.value}`);
+    }
+    const timeLocale = useI18n().isEn.value ? 'en-US' : 'zh-CN';
+    const t = new Date(scannedAt.value).toLocaleTimeString(timeLocale, { hour12: false });
+    return tr(
+      `${workspaceLabel.value} · 自动扫描 · ${t}`,
+      `${workspaceLabel.value} · Auto-scan · ${t}`,
+    );
   });
+
+  function notifyTranslated(msg: string) {
+    notify(translateBackendMessage(msg));
+  }
 
   return {
     ready,
@@ -377,6 +397,7 @@ export const useLabOpsStore = defineStore('labops', () => {
     draftSessions,
     toastMessage,
     notify,
+    notifyTranslated,
     bootstrap,
     enterDemoSandbox,
     resetDemoSandbox,

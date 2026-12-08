@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { Button as TButton } from 'tdesign-vue-next';
 import DatasetTree from '@/components/DatasetTree.vue';
 import LabIcon from '@/components/LabIcon.vue';
+import { tr } from '@/i18n';
 import { useLabOpsStore } from '@/stores/labops';
 import type { DatasetItem } from '@/types/labops';
 import type { ParsedRoute } from '@/utils/route';
@@ -43,28 +44,32 @@ const currentDataset = computed<DatasetItem | undefined>(() =>
 </script>
 
 <template>
-  <section v-if="route.view === 'datasets'" aria-label="数据集">
+  <section v-if="route.view === 'datasets'" :aria-label="tr('数据集', 'Datasets')">
     <div class="section-heading">
       <label class="search-box">
         <LabIcon name="search" />
-        <input v-model="search" placeholder="搜索数据集或标签" aria-label="搜索数据集" />
+        <input
+          v-model="search"
+          :placeholder="tr('搜索数据集或标签', 'Search datasets or tags')"
+          :aria-label="tr('搜索数据集', 'Search datasets')"
+        />
       </label>
       <TButton variant="outline" theme="primary" @click="emit('openDatasetEdit')">
         <template #icon><LabIcon name="plus" /></template>
-        登记数据集
+        {{ tr('登记数据集', 'Register Dataset') }}
       </TButton>
     </div>
 
     <div v-if="visibleDatasets.length" data-tour="datasets-table" class="panel table-wrap">
-      <table aria-label="数据集列表">
+      <table :aria-label="tr('数据集列表', 'Dataset list')">
         <thead>
           <tr>
-            <th>数据集</th>
-            <th>类型</th>
-            <th>大小</th>
-            <th>标签</th>
-            <th>已配置服务器</th>
-            <th>操作</th>
+            <th>{{ tr('数据集', 'Dataset') }}</th>
+            <th>{{ tr('类型', 'Type') }}</th>
+            <th>{{ tr('大小', 'Size') }}</th>
+            <th>{{ tr('标签', 'Tags') }}</th>
+            <th>{{ tr('已配置服务器', 'Configured Hosts') }}</th>
+            <th>{{ tr('操作', 'Actions') }}</th>
           </tr>
         </thead>
         <tbody>
@@ -84,12 +89,12 @@ const currentDataset = computed<DatasetItem | undefined>(() =>
                   class="text-button"
                   :href="`#datasets/${encodeURIComponent(item.id)}`"
                   @click.prevent="emit('navigate', `datasets/${encodeURIComponent(item.id)}`)"
-                >查看详情</a>
+                >{{ tr('查看详情', 'Details') }}</a>
                 <button
                   type="button"
                   class="text-button danger-text"
                   @click="emit('openDeleteDataset', item)"
-                >删除</button>
+                >{{ tr('删除', 'Delete') }}</button>
               </div>
             </td>
           </tr>
@@ -98,29 +103,36 @@ const currentDataset = computed<DatasetItem | undefined>(() =>
     </div>
     <div v-else data-tour="datasets-table" class="panel empty">
       <LabIcon name="database" />
-      <h2>尚未登记数据集</h2>
-      <p>登记数据集的构造背景、目录结构以及在各台实验服务器上的挂载路径。</p>
+      <h2>{{ tr('尚未登记数据集', 'No Datasets Registered') }}</h2>
+      <p>
+        {{
+          tr(
+            '登记数据集的构造背景、目录结构以及在各台实验服务器上的挂载路径。',
+            'Register dataset background, directory structure, and physical mount paths across compute servers.',
+          )
+        }}
+      </p>
       <TButton theme="primary" @click="emit('openDatasetEdit')">
         <template #icon><LabIcon name="plus" /></template>
-        登记第一个数据集
+        {{ tr('登记第一个数据集', 'Register First Dataset') }}
       </TButton>
     </div>
   </section>
 
-  <section v-else aria-label="数据集详情">
+  <section v-else :aria-label="tr('数据集详情', 'Dataset Details')">
     <div class="section-heading">
       <a class="text-button" href="#datasets" @click.prevent="emit('navigate', 'datasets')">
-        返回数据集
+        {{ tr('返回数据集', 'Back to Datasets') }}
       </a>
       <div v-if="currentDataset" class="button-row">
         <TButton variant="outline" @click="emit('openDatasetEdit', currentDataset)">
-          编辑数据集
+          {{ tr('编辑数据集', 'Edit Dataset') }}
         </TButton>
         <TButton
           theme="danger"
           variant="outline"
           @click="emit('openDeleteDataset', currentDataset)"
-        >删除</TButton>
+        >{{ tr('删除', 'Delete') }}</TButton>
       </div>
     </div>
 
@@ -150,14 +162,14 @@ const currentDataset = computed<DatasetItem | undefined>(() =>
 
       <div v-if="detailTab === 'readme'" class="detail-body panel">
         <p class="report-content">{{ currentDataset.desc }}</p>
-        <h3 class="dialog-subhead">目录结构</h3>
+        <h3 class="dialog-subhead">{{ tr('目录结构', 'Directory Structure') }}</h3>
         <DatasetTree
           v-if="currentDataset.treeNodes?.length"
           :key="currentDataset.id"
           :nodes="currentDataset.treeNodes"
         />
         <pre v-else class="json-preview">{{ currentDataset.tree }}</pre>
-        <h3 class="dialog-subhead">读取流程</h3>
+        <h3 class="dialog-subhead">{{ tr('读取流程', 'Loading Guide') }}</h3>
         <p class="report-content">{{ currentDataset.loading }}</p>
       </div>
 
@@ -168,12 +180,14 @@ const currentDataset = computed<DatasetItem | undefined>(() =>
             <code>{{ path }}</code>
           </div>
         </div>
-        <p v-else class="subtle" style="margin-bottom: 8px">暂未配置服务器路径映射。</p>
+        <p v-else class="subtle" style="margin-bottom: 8px">
+          {{ tr('暂未配置服务器路径映射。', 'No server mount paths configured yet.') }}
+        </p>
         <pre class="json-preview">{{ JSON.stringify({ tags: currentDataset.tags, paths: currentDataset.paths }, null, 2) }}</pre>
       </div>
     </template>
     <div v-else class="panel empty">
-      <p>找不到此数据集。</p>
+      <p>{{ tr('找不到此数据集。', 'Dataset not found.') }}</p>
     </div>
   </section>
 </template>

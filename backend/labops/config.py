@@ -15,6 +15,10 @@ class LabOpsSettings:
     scan_interval_sec: float = 4.0
     run_poll_interval_sec: float = 2.5
     remote_cache_root: str = "~/.cache/labops"
+    max_pull_compressed_bytes: int = 128 * 1024 * 1024
+    max_pull_extracted_bytes: int = 256 * 1024 * 1024
+    max_pull_single_file_bytes: int = 64 * 1024 * 1024
+    max_pull_files: int = 500
     static_dir: Path | None = None
 
     @property
@@ -35,6 +39,10 @@ class LabOpsSettings:
             scan_interval_sec=self.scan_interval_sec,
             run_poll_interval_sec=self.run_poll_interval_sec,
             remote_cache_root=self.remote_cache_root,
+            max_pull_compressed_bytes=self.max_pull_compressed_bytes,
+            max_pull_extracted_bytes=self.max_pull_extracted_bytes,
+            max_pull_single_file_bytes=self.max_pull_single_file_bytes,
+            max_pull_files=self.max_pull_files,
             static_dir=self.static_dir,
         )
 

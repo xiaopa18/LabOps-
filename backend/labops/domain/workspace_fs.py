@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import time
 import uuid
 from pathlib import Path, PurePosixPath
@@ -46,14 +47,17 @@ def safe_rmtree(target: Path) -> None:
     if not target.exists():
         return
 
-    def _onexc(func: Any, path_str: str, _exc: BaseException) -> None:
+    def _unlock_and_retry(func: Any, path_str: str) -> None:
         try:
             os.chmod(path_str, stat.S_IWRITE | stat.S_IREAD)
             func(path_str)
         except OSError:
             pass
 
-    shutil.rmtree(target, onexc=_onexc)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target, onexc=lambda func, path_str, _exc: _unlock_and_retry(func, path_str))
+    else:
+        shutil.rmtree(target, onerror=lambda func, path_str, _exc_info: _unlock_and_retry(func, path_str))
 
 
 def write_text_lf(path: Path, content: str) -> None:

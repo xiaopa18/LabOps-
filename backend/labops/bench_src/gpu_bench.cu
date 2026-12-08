@@ -17,6 +17,15 @@
         }                                                                      \
     } while (0)
 
+#define CHECK_CUBLAS(expr)                                                     \
+    do {                                                                       \
+        cublasStatus_t st = (expr);                                            \
+        if (st != CUBLAS_STATUS_SUCCESS) {                                     \
+            std::fprintf(stderr, "cuBLAS error: %d\n", static_cast<int>(st));  \
+            return 1;                                                          \
+        }                                                                      \
+    } while (0)
+
 static int run_single_gpu(int gpu_id) {
     CHECK_CUDA(cudaSetDevice(gpu_id));
     cublasHandle_t handle;
@@ -43,37 +52,37 @@ static int run_single_gpu(int gpu_id) {
 
     const float alpha = 1.0f, beta = 0.0f;
     // FP32 GEMM
-    cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
+    CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
                  d_a32, CUDA_R_32F, n, d_b32, CUDA_R_32F, n, &beta, d_c32, CUDA_R_32F, n,
-                 CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+                 CUDA_R_32F, CUBLAS_GEMM_DEFAULT));
     CHECK_CUDA(cudaDeviceSynchronize());
 
     const int iters32 = 6;
     CHECK_CUDA(cudaEventRecord(ev_start));
     for (int i = 0; i < iters32; ++i) {
-        cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
+        CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
                      d_a32, CUDA_R_32F, n, d_b32, CUDA_R_32F, n, &beta, d_c32, CUDA_R_32F, n,
-                     CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
+                     CUDA_R_32F, CUBLAS_GEMM_DEFAULT));
     }
     CHECK_CUDA(cudaEventRecord(ev_stop));
     CHECK_CUDA(cudaEventSynchronize(ev_stop));
     float ms32 = 1.0f;
     CHECK_CUDA(cudaEventElapsedTime(&ms32, ev_start, ev_stop));
     double flops = 2.0 * static_cast<double>(n) * n * n;
-    double fp32_tflops = (flops * iters32) / (ms32 * 1e9);
+    double fp32_tflops = (flops * iters32) / ((ms32 > 1e-4f ? ms32 : 1e-4f) * 1e9);
 
     // FP16 Tensor Core GEMM
-    cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
+    CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
                  d_a16, CUDA_R_16F, n, d_b16, CUDA_R_16F, n, &beta, d_c32, CUDA_R_32F, n,
-                 CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                 CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     CHECK_CUDA(cudaDeviceSynchronize());
 
     const int iters16 = 12;
     CHECK_CUDA(cudaEventRecord(ev_start));
     for (int i = 0; i < iters16; ++i) {
-        cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
+        CHECK_CUBLAS(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha,
                      d_a16, CUDA_R_16F, n, d_b16, CUDA_R_16F, n, &beta, d_c32, CUDA_R_32F, n,
-                     CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                     CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
     CHECK_CUDA(cudaEventRecord(ev_stop));
     CHECK_CUDA(cudaEventSynchronize(ev_stop));

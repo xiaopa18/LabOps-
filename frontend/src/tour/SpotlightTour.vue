@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, type CSSProperties } from 'vue';
 import { Button as TButton } from 'tdesign-vue-next';
 import LabIcon from '@/components/LabIcon.vue';
 import StreamingText from '@/components/StreamingText.vue';
+import { tr } from '@/i18n';
 import { useTourStore } from './useTour';
 
 const tour = useTourStore();
@@ -102,7 +103,7 @@ onUnmounted(() => {
       :class="{ 'tour-interactive': tour.currentStep.allowInteraction }"
       role="dialog"
       aria-modal="true"
-      aria-label="产品交互导览"
+      :aria-label="tr('产品交互导览', 'Interactive Product Tour')"
     >
       <!-- SVG 聚光灯遮罩层 -->
       <svg class="tour-backdrop-svg" aria-hidden="true">
@@ -192,28 +193,28 @@ onUnmounted(() => {
           <button
             type="button"
             class="icon-button tour-close"
-            aria-label="退出导览"
-            title="退出导览 (Esc)"
+            :aria-label="tr('退出导览', 'Exit tour')"
+            :title="tr('退出导览 (Esc)', 'Exit tour (Esc)')"
             @click="tour.stop()"
           >
             <LabIcon name="close" />
           </button>
         </header>
 
-        <h3 :key="`title-${tour.activeScenarioId}-${tour.currentStepIndex}`" class="tour-title">
+        <h3 :key="`title-${tour.activeScenarioId}-${tour.currentStepIndex}-${tour.currentStep.title}`" class="tour-title">
           <StreamingText :text="tour.currentStep.title" />
         </h3>
 
         <p class="tour-desc">{{ tour.currentStep.description }}</p>
 
-        <div class="tour-dots" role="tablist" aria-label="导览步骤进度">
+        <div class="tour-dots" role="tablist" :aria-label="tr('导览步骤进度', 'Tour step progress')">
           <button
             v-for="(step, idx) in tour.activeSteps"
             :key="step.id"
             type="button"
             class="tour-dot"
             :class="{ 'dot-active': idx === tour.currentStepIndex, 'dot-done': idx < tour.currentStepIndex }"
-            :aria-label="`跳至第 ${idx + 1} 步：${step.title}`"
+            :aria-label="tr(`跳至第 ${idx + 1} 步：${step.title}`, `Jump to step ${idx + 1}: ${step.title}`)"
             :aria-selected="idx === tour.currentStepIndex"
             @click="tour.jumpTo(idx)"
           />
@@ -221,7 +222,7 @@ onUnmounted(() => {
 
         <footer class="tour-footer">
           <button type="button" class="text-button tour-skip" @click="tour.stop()">
-            结束导览
+            {{ tr('结束导览', 'End Tour') }}
           </button>
           <div class="button-row">
             <TButton
@@ -230,7 +231,7 @@ onUnmounted(() => {
               variant="outline"
               :disabled="tour.transitioning"
               @click="tour.prev()"
-            >上一步</TButton>
+            >{{ tr('上一步', 'Back') }}</TButton>
             <TButton
               size="small"
               theme="primary"
@@ -240,7 +241,7 @@ onUnmounted(() => {
               <template v-if="tour.isLastStep" #icon>
                 <LabIcon name="check" />
               </template>
-              {{ tour.isLastStep ? '完成导览' : '下一步' }}
+              {{ tour.isLastStep ? tr('完成导览', 'Finish') : tr('下一步', 'Next') }}
             </TButton>
           </div>
         </footer>
