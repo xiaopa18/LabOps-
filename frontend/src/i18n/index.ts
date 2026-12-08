@@ -106,6 +106,7 @@ export function formatBindingText(raw?: string | null): string {
     .replace(/(\d+)\s*个空闲 NUMA 节点/g, '$1 idle NUMA node(s)')
     .replace(/(\d+)\s*个 NUMA 节点/g, '$1 NUMA node(s)')
     .replace(/(\d+)\s*块 GPU/g, '$1 GPU(s)')
+    .replace(/（驱动异常暂不可调度）/g, ' (driver error, scheduling paused)')
     .replace(/（实时空闲\s*(\d+)）/g, ' ($1 idle now)')
     .replace(/（可用\s*(\d+)）/g, ' ($1 free)');
   return out;

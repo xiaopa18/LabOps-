@@ -7,7 +7,9 @@ const props = defineProps<{
   caption?: string;
 }>();
 
-const isFiniteVal = computed(() => typeof props.value === 'number' && Number.isFinite(props.value));
+const isFiniteVal = computed(
+  () => typeof props.value === 'number' && Number.isFinite(props.value) && props.value >= 0,
+);
 const clamped = computed(() => Math.min(100, Math.max(0, props.value ?? 0)));
 </script>
 

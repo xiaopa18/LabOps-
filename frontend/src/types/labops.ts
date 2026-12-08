@@ -88,6 +88,7 @@ export interface ServerItem {
   gpuBusy: number[];
   gpuMemory: GpuMemoryTelemetry[];
   gpuNuma: number[];
+  gpuError?: string;
   disk: number;
   numa: NumaNodeTelemetry[];
   drives: DriveTelemetry[];

@@ -94,7 +94,7 @@ function gpuMemPct(mem?: { used: number; capacity: number }): number | undefined
 }
 
 function gpuMemLabel(mem?: { used: number; capacity: number }): string {
-  return mem ? `${mem.used} / ${mem.capacity} GB` : '';
+  return mem && mem.capacity > 0 ? `${mem.used} / ${mem.capacity} GB` : '';
 }
 
 function deviceResult(host: ServerItem, kind: 'numa' | 'gpu' | 'disk', id: number | string): DeviceBenchmarkResult | undefined {
@@ -300,7 +300,17 @@ defineExpose({ selectHost });
                   </span>
                 </td>
                 <td>{{ host.numa.length || '—' }}</td>
-                <td>{{ host.ready ? `${store.availableGpuCount(host)} / ${host.gpu.length}` : '—' }}</td>
+                <td>
+                  <template v-if="host.ready">
+                    <span>{{ `${store.availableGpuCount(host)} / ${host.gpu.length}` }}</span>
+                    <span
+                      v-if="host.gpuError"
+                      class="gpu-err-pill"
+                      :title="host.gpuError"
+                    >{{ tr('驱动异常', 'Driver Err') }}</span>
+                  </template>
+                  <template v-else>—</template>
+                </td>
                 <td><LabMeter :name="tr('磁盘使用率', 'Disk usage')" :value="host.ready ? host.disk : undefined" /></td>
               </tr>
             </tbody>
@@ -500,6 +510,18 @@ defineExpose({ selectHost });
               <div class="resource-heading">
                 <h3>GPU</h3>
                 <span>{{ store.availableGpuCount(selectedHost) }} / {{ selectedHost.gpu.length }} {{ tr('可调度', 'idle') }}</span>
+              </div>
+              <div v-if="selectedHost.gpuError" class="gpu-driver-alert" role="alert">
+                <strong>{{ tr('GPU 驱动 / NVML 异常：', 'GPU Driver / NVML Error: ') }}</strong>
+                <code>{{ selectedHost.gpuError }}</code>
+                <span v-if="selectedHost.gpu.length">
+                  {{
+                    tr(
+                      '（已从内核设备兜底识别物理显卡与 NUMA 拓扑，驱动恢复前暂停 GPU 调度）',
+                      '(Physical GPUs & NUMA topology detected via kernel fallback; GPU scheduling paused until driver recovers)',
+                    )
+                  }}
+                </span>
               </div>
               <div v-if="selectedHost.gpu.length" class="table-wrap">
                 <table class="resource-table" :aria-label="tr('GPU 列表', 'GPU list')">

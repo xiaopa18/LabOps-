@@ -342,9 +342,13 @@ export const useLabOpsStore = defineStore('labops', () => {
   }
 
   function isGpuFree(host: ServerItem, id: number): boolean {
+    const busy = host.gpuBusy[id];
     return (
       host.ready &&
-      (host.gpuBusy[id] ?? 0) < host.gpuThreshold &&
+      !host.gpuError &&
+      typeof busy === 'number' &&
+      busy >= 0 &&
+      busy < host.gpuThreshold &&
       !ownerOfDevice(host.id, 'gpu', id)
     );
   }

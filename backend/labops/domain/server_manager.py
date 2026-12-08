@@ -152,6 +152,7 @@ class ServerManager:
             "gpuBusy": topo.get("gpuBusy") or [],
             "gpuMemory": topo.get("gpuMemory") or [],
             "gpuNuma": topo.get("gpuNuma") or [],
+            "gpuError": topo.get("gpuError") or "",
             "disk": topo.get("disk", 0),
             "numa": topo.get("numa") or [],
             "drives": topo.get("drives") or [],
@@ -420,7 +421,10 @@ class ServerManager:
 
         remote_bench_dir = ""
         if not use_mock:
-            remote_bench_dir = await self._ensure_remote_bench_binaries(alias, need_gpu=bool(srv["gpu"]))
+            remote_bench_dir = await self._ensure_remote_bench_binaries(
+                alias,
+                need_gpu=bool(srv["gpu"]) and not bool(srv.get("gpuError")),
+            )
 
         quoted_bench = self.ssh._quote_remote_dir(remote_bench_dir) if remote_bench_dir else ""
         updates: list[tuple[str, str, dict[str, Any]]] = []
@@ -444,9 +448,10 @@ class ServerManager:
             tested["numa"] += 1
 
         # 2. GPU 算力与显存带宽
+        gpu_has_err = bool(srv.get("gpuError"))
         for gid in range(len(srv["gpu"])):
-            busy_val = srv["gpuBusy"][gid] if gid < len(srv["gpuBusy"]) else 0
-            if gid in srv_bind["gpu"] or busy_val >= gpu_thresh:
+            busy_val = srv["gpuBusy"][gid] if gid < len(srv["gpuBusy"]) else -1
+            if gpu_has_err or busy_val < 0 or gid in srv_bind["gpu"] or busy_val >= gpu_thresh:
                 skipped.append(f"GPU {gid}")
                 continue
             if use_mock:
@@ -526,8 +531,10 @@ class ServerManager:
 
         def is_avail(idx: int) -> bool:
             if kind == "gpu":
-                busy_val = srv["gpuBusy"][idx] if idx < len(srv["gpuBusy"]) else 0
-                return idx not in srv_bind["gpu"] and busy_val < gpu_thresh
+                if srv.get("gpuError"):
+                    return False
+                busy_val = srv["gpuBusy"][idx] if idx < len(srv["gpuBusy"]) else -1
+                return idx not in srv_bind["gpu"] and 0 <= busy_val < gpu_thresh
             cpu_val = srv["numa"][idx].get("cpu", 0) if idx < len(srv["numa"]) else 0
             return idx not in srv_bind["numa"] and cpu_val < cpu_thresh
 

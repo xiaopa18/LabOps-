@@ -883,3 +883,126 @@ async def test_bilingual_agent_protocol_and_open_source_docs(app_client: Any) ->
     ]:
         assert (repo_root / rel_path).exists(), f"Missing bilingual doc: {rel_path}"
 
+
+async def test_probe_host_stale_nfs_multipartition_drives_and_gpu_driver_fallback(
+    app_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证磁盘容量探测容忍 df 非零退出码并正确汇总多分区主挂载点，以及 nvidia-smi 版本不匹配时回退识别物理显卡且禁止错误调度。"""
+    import subprocess as std_subprocess
+    from labops.remote_scripts import probe_host
+
+    # 1. 模拟存在失效 NFS 挂载导致 df 退出码为 1，且 sdb 同时包含 /boot/efi (1GB) 与 /data (12TB) 两个分区
+    sample_df_stdout = (
+        "Filesystem           1-blocks          Used     Available Capacity Mounted on\n"
+        "/dev/sda1        943940464640  867141521408   28772487168      97% /\n"
+        "/dev/sdb1          1124995072       6438912    1118556160       1% /boot/efi\n"
+        "/dev/sdb2      11903259082752 8495871631360 2807420211200      76% /data\n"
+        "/dev/nvme0n1     943971160064  823579254784   72365273088      92% /nvme0\n"
+    )
+    sample_lsblk_stdout = json.dumps(
+        {
+            "blockdevices": [
+                {
+                    "name": "sda",
+                    "type": "disk",
+                    "rota": False,
+                    "tran": None,
+                    "mountpoint": None,
+                    "size": 960197124096,
+                    "children": [{"name": "sda1", "type": "part", "rota": False, "tran": None, "mountpoint": "/", "size": 960194674688}],
+                },
+                {
+                    "name": "sdb",
+                    "type": "disk",
+                    "rota": True,
+                    "tran": None,
+                    "mountpoint": None,
+                    "size": 12000138625024,
+                    "children": [
+                        {"name": "sdb1", "type": "part", "rota": True, "tran": None, "mountpoint": "/boot/efi", "size": 1127219200},
+                        {"name": "sdb2", "type": "part", "rota": True, "tran": None, "mountpoint": "/data", "size": 11999009308672},
+                    ],
+                },
+                {
+                    "name": "nvme0n1",
+                    "type": "disk",
+                    "rota": False,
+                    "tran": "nvme",
+                    "mountpoint": "/nvme0",
+                    "size": 960197124096,
+                },
+            ]
+        }
+    )
+
+    def fake_drive_run(cmd: list[str], **kwargs: Any) -> std_subprocess.CompletedProcess[str]:
+        if cmd[0] == "lsblk":
+            return std_subprocess.CompletedProcess(cmd, 0, sample_lsblk_stdout, "")
+        # 模拟 df 因 Stale file handle 返回退出码 1，但 stdout 仍完整输出本地磁盘记录
+        return std_subprocess.CompletedProcess(cmd, 1, sample_df_stdout, "df: /3t: Stale file handle\n")
+
+    monkeypatch.setattr(probe_host.subprocess, "run", fake_drive_run)
+    drives, disk_pct = probe_host.probe_drives({}, {}, 0.2)
+    assert len(drives) == 3
+    by_id = {d["id"]: d for d in drives}
+    assert by_id["sda"]["used"] > 800
+    assert by_id["nvme0n1"]["used"] > 750
+    # sdb 必须选取大容量主数据挂载点 /data 而非 1GB 的 /boot/efi，且累加真实已用容量
+    assert by_id["sdb"]["mount"] == "/data"
+    assert by_id["sdb"]["used"] > 7900
+    assert by_id["sdb"]["capacity"] > 11000
+    assert disk_pct > 70
+
+    # 2. 模拟 nvidia-smi 驱动版本不匹配报错退出 (returncode=1)，验证捕获 gpuError 并回退枚举 8 张 RTX 3090 且绝不误判为空闲可调度
+    def fake_gpu_run(cmd: list[str], **kwargs: Any) -> std_subprocess.CompletedProcess[str]:
+        return std_subprocess.CompletedProcess(
+            cmd,
+            1,
+            "Failed to initialize NVML: Driver/library version mismatch\nNVML library version: 595.112\n",
+            "",
+        )
+
+    monkeypatch.setattr(probe_host.shutil, "which", lambda _: "/usr/bin/nvidia-smi")
+    monkeypatch.setattr(probe_host.subprocess, "run", fake_gpu_run)
+    monkeypatch.setattr(probe_host, "_read_kernel_nvidia_version", lambda: "595.99.02")
+    monkeypatch.setattr(
+        probe_host,
+        "_fallback_discover_physical_gpus",
+        lambda: [("NVIDIA GeForce RTX 3090", 0 if i < 3 else 1) for i in range(8)],
+    )
+    g_models, g_busy, g_mem, g_numa, g_err = probe_host.probe_gpus()
+    assert len(g_models) == 8
+    assert g_models[0] == "NVIDIA GeForce RTX 3090"
+    assert g_busy == [-1] * 8
+    assert g_numa == [0, 0, 0, 1, 1, 1, 1, 1]
+    assert "Driver/library version mismatch" in g_err
+    assert "595.99.02" in g_err
+
+    # 3. 验证调度器在存在 gpuError / busy=-1 时绝不将驱动故障显卡当作空闲显卡分配
+    app, _, _, _ = app_client
+    prod_c = await app.state.pool.get_prod()
+    fake_srv = {
+        "cpuThreshold": 25.0,
+        "gpuThreshold": 10.0,
+        "numa": [{"id": 0, "cpu": 5}, {"id": 1, "cpu": 5}],
+        "gpu": g_models,
+        "gpuBusy": g_busy,
+        "gpuMemory": g_mem,
+        "gpuNuma": g_numa,
+        "gpuError": g_err,
+    }
+    fake_job = {
+        "req_numa_count": 0,
+        "req_gpu_count": 1,
+        "is_auto": 0,
+        "req_numa_ids_json": None,
+        "allow_numa_ids_json": None,
+        "allow_gpu_ids_json": None,
+    }
+    c_numa, c_gpu, missing = prod_c.scheduler._select_topology_resources(fake_srv, set(), set(), fake_job)
+    assert c_numa == []
+    assert c_gpu == []
+    assert any("驱动异常暂不可调度" in m for m in missing)
+
+

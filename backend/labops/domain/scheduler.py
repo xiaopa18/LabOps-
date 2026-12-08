@@ -436,14 +436,16 @@ class RunScheduler:
                 continue
             free_numa.append(nid)
 
+        gpu_error = str(srv.get("gpuError") or "").strip()
         free_gpu: list[int] = []
-        for gid in range(len(srv["gpu"])):
-            busy = srv["gpuBusy"][gid] if gid < len(srv["gpuBusy"]) else 0
-            if gid in occupied_gpu or busy >= gpu_thresh:
-                continue
-            if allow_gpu is not None and gid not in allow_gpu:
-                continue
-            free_gpu.append(gid)
+        if not gpu_error:
+            for gid in range(len(srv["gpu"])):
+                busy = srv["gpuBusy"][gid] if gid < len(srv["gpuBusy"]) else -1
+                if busy < 0 or gid in occupied_gpu or busy >= gpu_thresh:
+                    continue
+                if allow_gpu is not None and gid not in allow_gpu:
+                    continue
+                free_gpu.append(gid)
 
         missing: list[str] = []
         if req_numa_count > 0:
@@ -463,7 +465,10 @@ class RunScheduler:
                 missing.append("空闲 CPU（整机实时负载高于阈值）")
 
         if len(free_gpu) < req_gpu_count:
-            missing.append(f"{req_gpu_count} 块 GPU（实时空闲 {len(free_gpu)}）")
+            if gpu_error:
+                missing.append(f"{req_gpu_count} 块 GPU（驱动异常暂不可调度）")
+            else:
+                missing.append(f"{req_gpu_count} 块 GPU（实时空闲 {len(free_gpu)}）")
         if missing:
             return [], [], missing
 

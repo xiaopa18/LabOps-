@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -94,52 +95,156 @@ def discover_numa_nodes() -> list[tuple[int, list[int], int, int]]:
     return nodes
 
 
-def probe_gpus() -> tuple[list[str], list[int], list[dict[str, int]], list[int]]:
+def _normalize_pci_bus_id(bus_id: str) -> str:
+    pci_norm = bus_id.strip().lower()
+    if pci_norm.startswith("00000000:"):
+        pci_norm = "0000:" + pci_norm.split(":", 1)[1]
+    elif pci_norm.count(":") == 1:
+        pci_norm = "0000:" + pci_norm
+    return pci_norm
+
+
+def _pci_numa_node(bus_id: str) -> int:
+    pci_norm = _normalize_pci_bus_id(bus_id)
+    numa_file = Path(f"/sys/bus/pci/devices/{pci_norm}/numa_node")
+    if numa_file.is_file():
+        try:
+            parsed = int(numa_file.read_text().strip())
+            return parsed if parsed >= 0 else 0
+        except ValueError:
+            return 0
+    return 0
+
+
+def _safe_float(raw: str, default: float = 0.0) -> float:
+    try:
+        return float(raw.strip())
+    except (ValueError, AttributeError):
+        return default
+
+
+def _read_kernel_nvidia_version() -> str:
+    ver_file = Path("/proc/driver/nvidia/version")
+    if not ver_file.is_file():
+        return ""
+    try:
+        first_line = ver_file.read_text(errors="replace").splitlines()[0]
+        m = re.search(r"Module(?:\s+for\s+\S+)?\s+([0-9]+\.[0-9]+(?:\.[0-9]+)*)", first_line)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+
+def _fallback_discover_physical_gpus() -> list[tuple[str, int]]:
+    """Fallback physical GPU model and NUMA discovery via /proc/driver/nvidia or sysfs PCI."""
+    found: list[tuple[str, int]] = []
+    proc_gpus = Path("/proc/driver/nvidia/gpus")
+    if proc_gpus.is_dir():
+        try:
+            for entry in sorted(proc_gpus.iterdir(), key=lambda p: p.name):
+                info_file = entry / "information"
+                model = "NVIDIA GPU"
+                if info_file.is_file():
+                    for line in info_file.read_text(errors="replace").splitlines():
+                        if line.strip().startswith("Model:"):
+                            parsed_model = line.split(":", 1)[1].strip()
+                            if parsed_model:
+                                model = parsed_model
+                            break
+                found.append((model, _pci_numa_node(entry.name)))
+        except Exception:
+            pass
+    if found:
+        return found
+
+    pci_root = Path("/sys/bus/pci/devices")
+    if pci_root.is_dir():
+        try:
+            for entry in sorted(pci_root.iterdir(), key=lambda p: p.name):
+                vendor_f = entry / "vendor"
+                class_f = entry / "class"
+                if not (vendor_f.is_file() and class_f.is_file()):
+                    continue
+                vendor = vendor_f.read_text().strip().lower()
+                dev_class = class_f.read_text().strip().lower()
+                if vendor == "0x10de" and (dev_class.startswith("0x0300") or dev_class.startswith("0x0302")):
+                    found.append((f"NVIDIA GPU ({entry.name})", _pci_numa_node(entry.name)))
+        except Exception:
+            pass
+    return found
+
+
+def probe_gpus() -> tuple[list[str], list[int], list[dict[str, int]], list[int], str]:
     models: list[str] = []
     busy: list[int] = []
     memory: list[dict[str, int]] = []
     gpu_numa: list[int] = []
-    try:
-        res = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,name,pci.bus_id,utilization.gpu,memory.used,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if res.returncode != 0:
-            return models, busy, memory, gpu_numa
-        for line in res.stdout.strip().splitlines():
-            cols = [c.strip() for c in line.split(",")]
-            if len(cols) < 6:
-                continue
-            _, name, bus_id, util_s, used_mib, total_mib = cols[:6]
-            models.append(name)
-            busy.append(int(float(util_s or 0)))
-            used_gb = round(float(used_mib or 0) / 1024)
-            cap_gb = max(1, round(float(total_mib or 1024) / 1024))
-            memory.append({"used": used_gb, "capacity": cap_gb})
-            pci_norm = bus_id.lower()
-            if pci_norm.startswith("00000000:"):
-                pci_norm = "0000:" + pci_norm.split(":", 1)[1]
-            numa_file = Path(f"/sys/bus/pci/devices/{pci_norm}/numa_node")
-            nid = 0
-            if numa_file.is_file():
-                try:
-                    parsed = int(numa_file.read_text().strip())
-                    nid = parsed if parsed >= 0 else 0
-                except ValueError:
-                    nid = 0
+    gpu_error = ""
+
+    smi_bin = shutil.which("nvidia-smi") or (
+        "/usr/bin/nvidia-smi" if Path("/usr/bin/nvidia-smi").is_file() else ""
+    )
+
+    if smi_bin:
+        try:
+            res = subprocess.run(
+                [
+                    smi_bin,
+                    "--query-gpu=index,name,pci.bus_id,utilization.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode == 0:
+                for line in res.stdout.strip().splitlines():
+                    cols = [c.strip() for c in line.split(",")]
+                    if len(cols) < 6:
+                        continue
+                    _, name, bus_id, util_s, used_mib, total_mib = cols[:6]
+                    models.append(name)
+                    busy.append(int(_safe_float(util_s, 0.0)))
+                    used_gb = round(_safe_float(used_mib, 0.0) / 1024)
+                    cap_gb = max(1, round(_safe_float(total_mib, 1024.0) / 1024))
+                    memory.append({"used": used_gb, "capacity": cap_gb})
+                    gpu_numa.append(_pci_numa_node(bus_id))
+                if models:
+                    return models, busy, memory, gpu_numa, ""
+            else:
+                raw_err = (res.stderr or res.stdout or "").strip()
+                err_lines = [ln.strip() for ln in raw_err.splitlines() if ln.strip()]
+                gpu_error = " | ".join(err_lines[:2]) if err_lines else f"nvidia-smi exited with code {res.returncode}"
+                kver = _read_kernel_nvidia_version()
+                if kver and kver not in gpu_error:
+                    gpu_error = f"{gpu_error} (Kernel Module: {kver})"
+        except subprocess.TimeoutExpired:
+            gpu_error = "nvidia-smi timed out (>8s)"
+        except Exception as exc:
+            gpu_error = f"nvidia-smi failed: {exc}"
+
+    fallback_gpus = _fallback_discover_physical_gpus()
+    if fallback_gpus:
+        for model, nid in fallback_gpus:
+            models.append(model)
+            busy.append(-1)
+            memory.append({"used": 0, "capacity": 0})
             gpu_numa.append(nid)
-    except Exception:
-        pass
-    return models, busy, memory, gpu_numa
+        if not gpu_error:
+            gpu_error = "nvidia-smi unavailable; physical GPUs detected via kernel/PCI bus"
+
+    return models, busy, memory, gpu_numa, gpu_error
 
 
-def probe_drives(ds1: dict[str, tuple[int, int, int]], ds2: dict[str, tuple[int, int, int]], dt: float) -> tuple[list[dict], int]:
+def _is_boot_mount(mount: str) -> bool:
+    return mount in ("/boot", "/boot/efi", "/efi", "/recovery") or mount.startswith("/boot/")
+
+
+def probe_drives(
+    ds1: dict[str, tuple[int, int, int]],
+    ds2: dict[str, tuple[int, int, int]],
+    dt: float,
+) -> tuple[list[dict], int]:
     drives: list[dict] = []
     total_used_b = 0
     total_cap_b = 0
@@ -150,38 +255,94 @@ def probe_drives(ds1: dict[str, tuple[int, int, int]], ds2: dict[str, tuple[int,
             text=True,
             timeout=4,
         )
-        df_res = subprocess.run(["df", "-B1", "-P"], capture_output=True, text=True, timeout=4)
+
+        # Use -l (--local) to skip stale/slow remote NFS/CIFS mounts, and always parse valid stdout lines
+        # even when df returns a non-zero exit code due to inaccessible or stale mounts.
+        df_res = subprocess.run(["df", "-l", "-B1", "-P"], capture_output=True, text=True, timeout=4)
+        if not df_res.stdout.strip():
+            df_res = subprocess.run(["df", "-B1", "-P"], capture_output=True, text=True, timeout=4)
+
         df_by_mount: dict[str, tuple[int, int]] = {}
-        if df_res.returncode == 0:
-            for line in df_res.stdout.splitlines()[1:]:
-                parts = line.split()
-                if len(parts) >= 6:
-                    try:
-                        df_by_mount[parts[5]] = (int(parts[2]), int(parts[1]))
-                    except ValueError:
-                        pass
+        df_by_dev: dict[str, tuple[int, int, str]] = {}
+        for line in df_res.stdout.splitlines()[1:]:
+            parts = line.split(None, 5)
+            if len(parts) < 6:
+                continue
+            try:
+                fs_spec = parts[0]
+                cap_val = int(parts[1])
+                used_val = int(parts[2])
+                mnt_val = parts[5].strip()
+            except ValueError:
+                continue
+            if not mnt_val or mnt_val.startswith("/snap"):
+                continue
+            df_by_mount[mnt_val] = (used_val, cap_val)
+            if fs_spec.startswith("/dev/"):
+                dev_short = Path(fs_spec).name
+                df_by_dev[dev_short] = (used_val, cap_val, mnt_val)
+                try:
+                    real_short = Path(os.path.realpath(fs_spec)).name
+                    df_by_dev[real_short] = (used_val, cap_val, mnt_val)
+                except Exception:
+                    pass
 
-        def find_mounts(node: dict) -> list[str]:
-            mounts = [node["mountpoint"]] if node.get("mountpoint") else []
+        def collect_subtree_nodes(node: dict) -> list[dict]:
+            items = [node]
             for ch in node.get("children") or []:
-                mounts.extend(find_mounts(ch))
-            return [m for m in mounts if m and not m.startswith("/snap")]
+                items.extend(collect_subtree_nodes(ch))
+            return items
 
-        if lsblk.returncode == 0:
+        if lsblk.returncode == 0 and lsblk.stdout.strip():
             doc = json.loads(lsblk.stdout)
             for dev in doc.get("blockdevices") or []:
                 if dev.get("type") != "disk":
                     continue
                 name = dev.get("name", "")
-                if name.startswith("loop") or name.startswith("ram"):
+                if name.startswith(("loop", "ram", "zram")):
                     continue
-                mounts = find_mounts(dev)
-                if not mounts:
+
+                seen_mounts: set[str] = set()
+                part_stats: list[tuple[str, int, int]] = []
+                for sub in collect_subtree_nodes(dev):
+                    sub_name = str(sub.get("name") or "")
+                    raw_mnt = str(sub.get("mountpoint") or "").strip()
+                    if raw_mnt == "[SWAP]" or raw_mnt.startswith("/snap"):
+                        raw_mnt = ""
+
+                    if sub_name in df_by_dev:
+                        u_b, c_b, df_mnt = df_by_dev[sub_name]
+                        eff_mnt = df_mnt or raw_mnt
+                        if eff_mnt and eff_mnt not in seen_mounts and not eff_mnt.startswith("/snap"):
+                            seen_mounts.add(eff_mnt)
+                            part_stats.append((eff_mnt, u_b, c_b))
+                            continue
+
+                    if raw_mnt and raw_mnt not in seen_mounts:
+                        seen_mounts.add(raw_mnt)
+                        if raw_mnt in df_by_mount:
+                            u_b, c_b = df_by_mount[raw_mnt]
+                        else:
+                            u_b, c_b = 0, int(sub.get("size") or 0)
+                        part_stats.append((raw_mnt, u_b, c_b))
+
+                if not part_stats:
                     continue
-                primary_mount = "/" if "/" in mounts else mounts[0]
-                used_b, cap_b = df_by_mount.get(primary_mount, (0, int(dev.get("size") or 0)))
+
+                used_b = sum(u for _, u, _ in part_stats)
+                cap_b = sum(c for _, _, c in part_stats)
+                if cap_b <= 0:
+                    cap_b = int(dev.get("size") or 0)
                 if cap_b <= 0:
                     continue
+
+                non_boot = [p for p in part_stats if not _is_boot_mount(p[0])]
+                candidates = non_boot if non_boot else part_stats
+                primary_mount = max(
+                    candidates,
+                    key=lambda p: (p[2], 1 if p[0] in ("/", "/data") else 0),
+                )[0]
+
                 total_used_b += used_b
                 total_cap_b += cap_b
                 tran = str(dev.get("tran") or "").lower()
@@ -241,7 +402,7 @@ def main() -> None:
             }
         )
 
-    gpu_models, gpu_busy, gpu_mem, gpu_numa = probe_gpus()
+    gpu_models, gpu_busy, gpu_mem, gpu_numa, gpu_error = probe_gpus()
     drives, disk_pct = probe_drives(ds1, ds2, dt)
     print(
         json.dumps(
@@ -251,6 +412,7 @@ def main() -> None:
                 "gpuBusy": gpu_busy,
                 "gpuMemory": gpu_mem,
                 "gpuNuma": gpu_numa,
+                "gpuError": gpu_error,
                 "drives": drives,
                 "disk": disk_pct,
             }
